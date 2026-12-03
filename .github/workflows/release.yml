@@ -60,7 +60,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/tinkr" "target/${{ matrix.target }}/release/tinkr-proxy" LICENSE NOTICE "dist/${NAME}/"
           echo "::warning::Unsigned build unless signing secrets are configured"
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: |
@@ -72,7 +72,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { path: artifacts, merge-multiple: true }
       - name: Generate checksums
         run: |
