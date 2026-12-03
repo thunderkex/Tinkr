@@ -37,12 +37,12 @@ fn decode(v: &RegValue) -> Option<EnvValue> {
     })
 }
 
-fn encode(v: &EnvValue) -> RegValue {
+fn encode(v: &EnvValue) -> RegValue<'static> {
     let mut w: Vec<u16> = v.value.encode_utf16().collect();
     w.push(0);
     let bytes: Vec<u8> = w.iter().flat_map(|u| u.to_le_bytes()).collect();
     RegValue {
-        bytes,
+        bytes: bytes.into(),
         vtype: if v.expand { REG_EXPAND_SZ } else { REG_SZ },
     }
 }
