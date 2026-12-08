@@ -162,3 +162,145 @@ fn property_random_needle_in_random_json_and_jsonl_haystack_always_survives() {
         );
     }
 }
+
+#[test]
+fn property_structured_and_text_needles_survive_across_all_payload_kinds() {
+    let mut rng = Rng(0x5151_2026_cafe_0001);
+
+    for trial in 0..80usize {
+        let len = 50 + rng.range(60);
+        let pos = 10 + rng.range(len.saturating_sub(20));
+        let tag = format!("STRUCT_NEEDLE_{trial}_{:06x}", rng.next() & 0xffffff);
+
+        let structured_line = match trial % 9 {
+            0 => format!("ok: false tag={tag}"),
+            1 => format!("success: false tag={tag}"),
+            2 => format!("isError: true tag={tag}"),
+            3 => format!("exit_code: 2 tag={tag}"),
+            4 => format!("HTTP/1.1 503 Service Unavailable tag={tag}"),
+            5 => format!("SQLSTATE[40P01] deadlock tag={tag}"),
+            6 => format!("ORA-01017 invalid login tag={tag}"),
+            7 => format!("SIGSEGV segmentation fault tag={tag}"),
+            _ => format!("<<<<<<< HEAD {tag}"),
+        };
+
+        let json_arr: Vec<Value> = (0..len)
+            .map(|i| {
+                if i == pos {
+                    match trial % 4 {
+                        0 => json!({"id": i, "ok": false, "tag": tag}),
+                        1 => json!({"id": i, "isError": true, "tag": tag}),
+                        2 => json!({"id": i, "exit_code": 7, "tag": tag}),
+                        _ => json!({"id": i, "status_code": 502, "tag": tag}),
+                    }
+                } else {
+                    json!({"id": i, "ok": true, "isError": false, "exit_code": 0, "status_code": 200, "pad": "repetitive_payload"})
+                }
+            })
+            .collect();
+        let json_s = serde_json::to_string_pretty(&json_arr).unwrap();
+        let r = compress::compress_tool_result(&json_s, TokenizerKind::Exact, None, false)
+            .expect("structured JSON must compress");
+        assert!(r.text.contains(&tag), "JSON lost structured needle {trial}");
+
+        let kind_idx = trial % 4;
+        let table = match kind_idx {
+            0 => {
+                let mut s = String::from("id,svc,status,note\n");
+                for i in 0..len {
+                    if i == pos {
+                        s.push_str(&format!("{i},api,ERR,{structured_line}\n"));
+                    } else {
+                        s.push_str(&format!("{i},worker,ok,steady heartbeat\n"));
+                    }
+                }
+                s
+            }
+            1 => {
+                let mut s = String::from("id\tsvc\tstatus\tnote\n");
+                for i in 0..len {
+                    if i == pos {
+                        s.push_str(&format!("{i}\tapi\tERR\t{structured_line}\n"));
+                    } else {
+                        s.push_str(&format!("{i}\tworker\tok\tsteady heartbeat\n"));
+                    }
+                }
+                s
+            }
+            2 => {
+                let mut s = String::from("| id | svc | status | note |\n| --- | --- | --- | --- |\n");
+                for i in 0..len {
+                    if i == pos {
+                        s.push_str(&format!("| {i} | api | ERR | {structured_line} |\n"));
+                    } else {
+                        s.push_str(&format!("| {i} | worker | ok | steady heartbeat |\n"));
+                    }
+                }
+                s
+            }
+            _ => {
+                let mut s = String::from(" id | svc | status | note\n----+-----+--------+------------------\n");
+                for i in 0..len {
+                    if i == pos {
+                        s.push_str(&format!(" {i} | api | ERR | {structured_line}\n"));
+                    } else {
+                        s.push_str(&format!(" {i} | worker | ok | steady heartbeat\n"));
+                    }
+                }
+                s
+            }
+        };
+        let r = compress::compress_tool_result(&table, TokenizerKind::Exact, None, false)
+            .expect("table must compress");
+        assert!(r.text.contains(&tag), "table kind {kind_idx} lost needle {trial}");
+
+        let mut yaml = String::from("items:\n");
+        for i in 0..len {
+            if i == pos {
+                yaml.push_str(&format!("  - name: item_{i}\n    note: \"{structured_line}\"\n"));
+            } else {
+                yaml.push_str(&format!("  - name: item_{i}\n    note: healthy_steady\n"));
+            }
+        }
+        let r = compress::compress_tool_result(&yaml, TokenizerKind::Exact, None, false)
+            .expect("YAML must compress");
+        assert!(r.text.contains(&tag), "YAML lost needle {trial}");
+
+        let mut xml = String::from("<?xml version=\"1.0\"?>\n<rows>\n");
+        for i in 0..len {
+            if i == pos {
+                xml.push_str(&format!("  <row id=\"{i}\">{structured_line}</row>\n"));
+            } else {
+                xml.push_str(&format!("  <row id=\"{i}\">steady_ok_record</row>\n"));
+            }
+        }
+        xml.push_str("</rows>\n");
+        let r = compress::compress_tool_result(&xml, TokenizerKind::Exact, None, false)
+            .expect("XML must compress");
+        assert!(r.text.contains(&tag), "XML lost needle {trial}");
+
+        let mut md = String::from("# Report\n\n## Details\n\n");
+        for i in 0..len {
+            if i == pos {
+                md.push_str(&format!("Alert: {structured_line}\n"));
+            } else {
+                md.push_str(&format!("Routine item {i} verified within SLA.\n"));
+            }
+        }
+        let r = compress::compress_tool_result(&md, TokenizerKind::Exact, None, false)
+            .expect("Markdown must compress");
+        assert!(r.text.contains(&tag), "Markdown lost needle {trial}");
+
+        let mut diff = String::from("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,90 +1,90 @@\n");
+        for i in 0..len {
+            if i == pos {
+                diff.push_str(&format!("+ // {structured_line}\n"));
+            } else {
+                diff.push_str(&format!("  let unchanged_{i} = step({i});\n"));
+            }
+        }
+        let r = compress::compress_tool_result(&diff, TokenizerKind::Exact, None, false)
+            .expect("Diff must compress");
+        assert!(r.text.contains(&tag), "Diff lost needle {trial}");
+    }
+}
