@@ -81,6 +81,7 @@ pub fn canonical_file_key(path: &str) -> String {
 
 fn make_entry_key(canon_path: &str, range: Option<(usize, usize)>) -> String {
     match range {
+        Some((0, n)) => format!("{canon_path}#tail:{n}"),
         Some((s, usize::MAX)) => format!("{canon_path}#{s}:eof"),
         Some((s, e)) => format!("{canon_path}#{s}:{e}"),
         None => canon_path.to_string(),
@@ -89,6 +90,7 @@ fn make_entry_key(canon_path: &str, range: Option<(usize, usize)>) -> String {
 
 fn format_scope_note(range: Option<(usize, usize)>) -> String {
     match range {
+        Some((0, n)) => format!("last {n} lines "),
         Some((s, usize::MAX)) => format!("lines {s}..eof "),
         Some((s, e)) => format!("lines {s}..{e} "),
         None => String::new(),
@@ -605,6 +607,62 @@ impl ReadCache {
             return finalize_hit(raw_bytes, before, &candidate, tok, recall, unicode);
         }
 
+        if let Some((0, n)) = range {
+            if n >= 1 {
+                if let Some(full_prev) = self.entries.get(&canon).cloned() {
+                    let full_lines: Vec<&str> = full_prev.text.lines().collect();
+                    let start_idx = full_lines.len().saturating_sub(n);
+                    let expected_slice = full_lines[start_idx..].join("\n");
+                    let actual_trimmed = lf.trim_end_matches('\n');
+                    if lf.len() <= MAX_CACHE_BYTES / 2 {
+                        self.entries.insert(
+                            entry_key,
+                            ReadSnapshot {
+                                seq: cur_seq,
+                                hash: hash.clone(),
+                                text: lf.clone(),
+                                range,
+                                origin: SnapshotOrigin::Read,
+                                ts: now,
+                            },
+                        );
+                        self.prune(now);
+                    }
+                    if before < defaults::MIN_PAYLOAD_TOKENS {
+                        return None;
+                    }
+                    let origin_label = match full_prev.origin {
+                        SnapshotOrigin::Read => "read",
+                        SnapshotOrigin::AgentEdit => "agent edit",
+                    };
+                    if actual_trimmed == expected_slice {
+                        let candidate = format!(
+                            "unchanged last {n} lines since {origin_label} #{} [{}]",
+                            full_prev.seq, full_prev.hash
+                        );
+                        return finalize_hit(raw_bytes, before, &candidate, tok, recall, unicode);
+                    } else {
+                        let diff = unified_diff(
+                            &expected_slice,
+                            actual_trimmed,
+                            start_idx,
+                            DIFF_CONTEXT,
+                        );
+                        if !diff.is_empty() {
+                            let candidate = format!(
+                                "changed last {n} lines since {origin_label} #{} [{} -> {}]:\n{diff}",
+                                full_prev.seq, full_prev.hash, hash
+                            );
+                            return finalize_hit(
+                                raw_bytes, before, &candidate, tok, recall, unicode,
+                            );
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+
         if let Some((start, end)) = range {
             if start >= 1 && end >= start {
                 if let Some(full_prev) = self.entries.get(&canon).cloned() {
@@ -835,6 +893,7 @@ fn parse_sed_range(expr: &str) -> Option<(usize, usize)> {
 fn parse_select_object_range(trailers: &[Vec<String>]) -> Option<Option<(usize, usize)>> {
     let mut skip: usize = 0;
     let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
     for tr in trailers {
         let bin = tr
             .first()?
@@ -855,6 +914,13 @@ fn parse_select_object_range(trailers: &[Vec<String>]) -> Option<Option<(usize, 
                 }
                 first = Some(n);
                 i += 2;
+            } else if a.eq_ignore_ascii_case("-last") {
+                let n: usize = tr.get(i + 1)?.parse().ok()?;
+                if n == 0 {
+                    return None;
+                }
+                last = Some(n);
+                i += 2;
             } else if a.eq_ignore_ascii_case("-skip") {
                 skip = tr.get(i + 1)?.parse().ok()?;
                 i += 2;
@@ -862,6 +928,12 @@ fn parse_select_object_range(trailers: &[Vec<String>]) -> Option<Option<(usize, 
                 return None;
             }
         }
+    }
+    if let Some(n) = last {
+        if skip > 0 || first.is_some() {
+            return None;
+        }
+        return Some(Some((0, n)));
     }
     match (skip, first) {
         (s, Some(f)) => Some(Some((s + 1, s.saturating_add(f)))),
@@ -912,6 +984,7 @@ pub fn extract_shell_read(cmd: &str) -> Option<(String, Option<(usize, usize)>)>
         "get-content" | "gc" => {
             let mut path_arg: Option<&str> = None;
             let mut total_count: Option<usize> = None;
+            let mut tail_count: Option<usize> = None;
             let mut i = 1;
             while i < words.len() {
                 let w = words[i];
@@ -928,6 +1001,13 @@ pub fn extract_shell_read(cmd: &str) -> Option<(String, Option<(usize, usize)>)>
                     }
                     total_count = Some(n);
                     i += 2;
+                } else if w.eq_ignore_ascii_case("-tail") || w.eq_ignore_ascii_case("-last") {
+                    let n: usize = words.get(i + 1)?.parse().ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    tail_count = Some(n);
+                    i += 2;
                 } else if w.eq_ignore_ascii_case("-raw") {
                     i += 1;
                 } else if w.starts_with('-') || path_arg.is_some() {
@@ -937,10 +1017,13 @@ pub fn extract_shell_read(cmd: &str) -> Option<(String, Option<(usize, usize)>)>
                     i += 1;
                 }
             }
-            let range = match (total_count, trailer_range) {
-                (Some(_), Some(_)) => return None,
-                (Some(n), None) => Some((1, n)),
-                (None, r) => r,
+            let range = match (total_count, tail_count, trailer_range) {
+                (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+                    return None
+                }
+                (Some(n), None, None) => Some((1, n)),
+                (None, Some(n), None) => Some((0, n)),
+                (None, None, r) => r,
             };
             path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), range))
         }
@@ -988,21 +1071,35 @@ pub fn extract_shell_read(cmd: &str) -> Option<(String, Option<(usize, usize)>)>
             if trailer_range.is_some() {
                 return None;
             }
-            let mut start: Option<usize> = None;
+            let mut start_plus: Option<usize> = None;
+            let mut tail_last: Option<usize> = None;
             let mut path_arg: Option<&str> = None;
             let mut i = 1;
             while i < words.len() {
                 let w = words[i];
                 if w == "-n" || w == "--lines" {
                     let v = words.get(i + 1)?;
-                    let plus = v.strip_prefix('+')?;
-                    start = Some(plus.parse().ok()?);
+                    if let Some(plus) = v.strip_prefix('+') {
+                        start_plus = Some(plus.parse().ok()?);
+                    } else {
+                        tail_last = Some(v.parse().ok()?);
+                    }
                     i += 2;
-                } else if let Some(rest) = w.strip_prefix("--lines=+") {
-                    start = Some(rest.parse().ok()?);
+                } else if let Some(rest) = w.strip_prefix("--lines=") {
+                    if let Some(plus) = rest.strip_prefix('+') {
+                        start_plus = Some(plus.parse().ok()?);
+                    } else {
+                        tail_last = Some(rest.parse().ok()?);
+                    }
                     i += 1;
                 } else if let Some(rest) = w.strip_prefix("-n+") {
-                    start = Some(rest.parse().ok()?);
+                    start_plus = Some(rest.parse().ok()?);
+                    i += 1;
+                } else if let Some(rest) = w.strip_prefix("-n") {
+                    tail_last = Some(rest.parse().ok()?);
+                    i += 1;
+                } else if w.starts_with('-') && w[1..].bytes().all(|b| b.is_ascii_digit()) {
+                    tail_last = Some(w[1..].parse().ok()?);
                     i += 1;
                 } else if w.starts_with('-') || path_arg.is_some() {
                     return None;
@@ -1011,8 +1108,13 @@ pub fn extract_shell_read(cmd: &str) -> Option<(String, Option<(usize, usize)>)>
                     i += 1;
                 }
             }
-            let s = start.filter(|&n| n >= 1)?;
-            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), Some((s, usize::MAX))))
+            let range = match (start_plus, tail_last) {
+                (Some(s), None) if s >= 1 => (s, usize::MAX),
+                (None, Some(n)) if n >= 1 => (0, n),
+                (None, None) => (0, 10),
+                _ => return None,
+            };
+            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), Some(range)))
         }
         "sed" => {
             if trailer_range.is_some() {

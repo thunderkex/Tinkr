@@ -166,6 +166,18 @@ fn edit_aware_ranged_shell_reads_and_cross_tool_dedup_across_adapters() {
     assert!(matches!(gc_out.decision, Decision::Compressed { .. }));
     assert!(String::from_utf8_lossy(&gc_out.output).contains("unchanged lines 1..60"));
 
+    let all_lines: Vec<&str> = v1.lines().collect();
+    let tail_50: String = all_lines[all_lines.len() - 50..].join("\n");
+    let tail_cmd = format!("tail -n 50 {}", fpath.to_string_lossy());
+    let tail_out = filters::process(&tail_cmd, 0, tail_50.as_bytes(), &ctx);
+    assert!(matches!(tail_out.decision, Decision::Compressed { .. }));
+    assert!(String::from_utf8_lossy(&tail_out.output).contains("unchanged last 50 lines"));
+
+    let gc_tail_cmd = format!("Get-Content {} -Tail 50", fpath.to_string_lossy());
+    let gc_tail_out = filters::process(&gc_tail_cmd, 0, tail_50.as_bytes(), &ctx);
+    assert!(matches!(gc_tail_out.decision, Decision::Compressed { .. }));
+    assert!(String::from_utf8_lossy(&gc_tail_out.output).contains("unchanged last 50 lines"));
+
     let v1_edited = v1.replace(
         "compute_slot_120(seed: u64) -> u64 { seed.wrapping_add(120) }",
         "compute_slot_120(seed: u64) -> u64 { seed.wrapping_add(999) }",
