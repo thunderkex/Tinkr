@@ -1,4 +1,3 @@
-// Thin companion extension for the VS Code family (zero compression logic; talks only to local `tinkr`).
 const vscode = require("vscode");
 const { execFile } = require("child_process");
 const fs = require("fs");
@@ -109,7 +108,6 @@ function buildTooltip(s) {
   const pctStr = pct.toFixed(1);
   const barUri = progressBarSvg(pct);
 
-  // Header row (Copilot-style title + right-aligned icon actions)
   md.appendMarkdown(
     `<table><tr>` +
       `<td width="180" align="left">$(sparkle) <b>Tinkr</b> <span style="color:#8b949e;">Active</span></td>` +
@@ -118,7 +116,6 @@ function buildTooltip(s) {
   );
   md.appendMarkdown(`---\n\n`);
 
-  // Primary metric block + progress bar
   const countMeta =
     Number(s.estimated_events || 0) > 0
       ? `${fmtNum(s.events)} events · ${fmtNum(s.measured_events)} exact · ${fmtNum(s.estimated_events)} est`
@@ -134,19 +131,16 @@ function buildTooltip(s) {
       `<img src="${barUri}" width="268" height="5" />\n\n`
   );
 
-  // Clean 2-column breakdown: Layers
   const layers = Object.entries(s.by_layer || {})
     .filter(([, v]) => v && (v.saved > 0 || v.events > 0))
     .sort((a, b) => (b[1].saved || 0) - (a[1].saved || 0))
     .slice(0, 4);
 
-  // Providers (only show real providers, hide "none")
   const providers = Object.entries(s.by_provider || {})
     .filter(([k, v]) => k !== "none" && v && (v.saved > 0 || v.events > 0))
     .sort((a, b) => (b[1].saved || 0) - (a[1].saved || 0))
     .slice(0, 4);
 
-  // Top tools
   const tools = Object.entries(s.by_tool || {})
     .filter(([, v]) => v && (v.saved > 0 || v.events > 0))
     .sort((a, b) => (b[1].saved || 0) - (a[1].saved || 0))
@@ -172,7 +166,6 @@ function buildTooltip(s) {
     );
   }
 
-  // Footer action row
   md.appendMarkdown(
     `---\n\n` +
       `<table><tr>` +
@@ -250,7 +243,6 @@ function activate(context) {
 
   refresh();
   const timer = setInterval(refresh, 15_000);
-  // Also watch Tinkr's data dir so status bar updates immediately when ledger.db changes.
   const dataDir =
     process.env.TINKR_HOME ||
     (process.platform === "win32" && process.env.LOCALAPPDATA
