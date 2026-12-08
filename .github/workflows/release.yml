@@ -189,15 +189,40 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/tinkr.rb
-          git commit -m "tinkr ${VER}"
-          git push origin HEAD:main
+          if git diff --cached --quiet; then
+            echo "Formula/tinkr.rb already up to date for ${VER}; skipping commit."
+          else
+            git commit -m "tinkr ${VER}"
+            git push origin HEAD:main
+          fi
+
+      - name: Check if package exists in microsoft/winget-pkgs
+        id: winget_check
+        if: env.WINGET_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/t/thunderkex/Tinkr")
+          if [ "$status" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = "404" ]; then
+            echo "::warning::Package 'thunderkex.Tinkr' is not yet present in microsoft/winget-pkgs (initial manifest PR must be merged first); skipping Winget update PR."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unexpected HTTP ${status} checking microsoft/winget-pkgs for thunderkex.Tinkr"
+            exit 1
+          fi
 
       - name: Submit Winget update PR (microsoft/winget-pkgs)
-        if: env.WINGET_TOKEN != ''
+        if: env.WINGET_TOKEN != '' && steps.winget_check.outputs.exists == 'true'
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: thunderkex.Tinkr
           release-tag: ${{ needs.prepare.outputs.tag }}
+          installers-regex: '-windows-(x64|arm64)\.zip$'
           token: ${{ secrets.WINGET_TOKEN }}
 
   publish-extensions:
@@ -228,14 +253,19 @@ jobs:
       - name: Publish to Open VSX
         if: env.OVSX_TOKEN != ''
         run: |
-          npx --yes ovsx publish "tinkr-companion-${VER}.vsix" -p "$OVSX_TOKEN"
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://open-vsx.org/api/thunderkex/tinkr-companion/${VER}")
+          if [ "$status" = "200" ]; then
+            echo "thunderkex.tinkr-companion ${VER} is already published on Open VSX; skipping."
+          else
+            npx --yes ovsx publish "tinkr-companion-${VER}.vsix" -p "$OVSX_TOKEN"
+          fi
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "8.14.8"
+          gradle-version: "9.8.2"
       - name: Build JetBrains plugin (.zip)
         run: |
           cd extensions/jetbrains
