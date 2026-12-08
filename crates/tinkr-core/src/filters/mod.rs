@@ -90,13 +90,13 @@ pub fn process_tuned(
 
     if kind == Kind::FileRead && exit_code == 0 {
         if let Some(store) = ctx.recall {
-            if let Some(file_path) = crate::read_dedup::extract_shell_read_path(cmd) {
+            if let Some((file_path, range)) = crate::read_dedup::extract_shell_read(cmd) {
                 let cache_path = store.dir().join("read-cache.json");
                 let mut cache = crate::read_dedup::ReadCache::load(&cache_path);
                 let hit = cache.observe_read(
                     &file_path,
                     raw,
-                    None,
+                    range,
                     ctx.tokenizer,
                     Some(store),
                     ctx.unicode,
@@ -139,14 +139,7 @@ pub fn process_tuned(
         if out == text {
             continue;
         }
-        let verified = if out.trim_start().starts_with('{') || out.trim_start().starts_with('[') {
-            verify::critical_lines(&text)
-                .into_iter()
-                .all(|cl| out.contains(cl.trim_matches([',', ' '])))
-                || verify::verify(&text, &out, exit_code).is_ok()
-        } else {
-            verify::verify(&text, &out, exit_code).is_ok()
-        };
+        let verified = crate::compress::verify_compressed(&text, &out, exit_code);
         if !verified {
             saw_unverified = true;
             continue;

@@ -1,13 +1,13 @@
-use serde_json::Value;
-use std::collections::HashMap;
 use crate::{
     compress,
     provider::Provider,
-    read_dedup::{ReadCache, SnapshotOrigin},
+    read_dedup::{self, DedupHit, ReadCache, SnapshotOrigin},
     recall::RecallStore,
     say_less::{self, Billing},
     tokenizer::TokenizerKind,
 };
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePolicy {
@@ -78,6 +78,93 @@ enum TrackedToolCall {
         path: String,
         content: String,
     },
+    Edit {
+        path: String,
+        edits: Vec<(String, String, bool)>,
+    },
+    Patch {
+        paths: Vec<String>,
+        patch_text: Option<String>,
+    },
+    ReadOnlyTool {
+        key: String,
+    },
+}
+
+fn extract_path_arg(input: &Value) -> Option<String> {
+    input["file_path"]
+        .as_str()
+        .or_else(|| input["path"].as_str())
+        .or_else(|| input["Path"].as_str())
+        .or_else(|| input["TargetFile"].as_str())
+        .or_else(|| input["target_file"].as_str())
+        .map(str::to_string)
+}
+
+fn extract_edit_pair(v: &Value) -> Option<(String, String, bool)> {
+    let old_s = v["old_string"]
+        .as_str()
+        .or_else(|| v["old_str"].as_str())
+        .or_else(|| v["Target"].as_str())
+        .or_else(|| v["TargetContent"].as_str())?;
+    let new_s = v["new_string"]
+        .as_str()
+        .or_else(|| v["new_str"].as_str())
+        .or_else(|| v["Replacement"].as_str())
+        .or_else(|| v["ReplacementContent"].as_str())?;
+    let all = v["replace_all"]
+        .as_bool()
+        .or_else(|| v["AllowMultiple"].as_bool())
+        .unwrap_or(false);
+    Some((old_s.to_string(), new_s.to_string(), all))
+}
+
+fn is_read_only_mcp_tool(lower: &str) -> bool {
+    let short = lower
+        .rsplit_once("__")
+        .map(|(_, s)| s)
+        .unwrap_or(lower)
+        .rsplit([':', '/', '.'])
+        .next()
+        .unwrap_or(lower);
+    let mutating = [
+        "write", "edit", "create", "delete", "remove", "rm", "update", "put", "post", "patch",
+        "insert", "drop", "exec", "run", "apply", "deploy", "push", "commit", "send", "mutate",
+        "set_",
+    ];
+    if mutating.iter().any(|m| short.contains(m) || lower.contains(m)) {
+        return false;
+    }
+    let prefixes = [
+        "list_",
+        "get_",
+        "find_",
+        "search_",
+        "describe_",
+        "show_",
+        "inspect_",
+        "select_",
+        "fetch_",
+        "lookup_",
+        "query_",
+        "read_",
+        "check_",
+    ];
+    let suffixes = ["_list", "_status", "_schema", "_info", "_summary"];
+    prefixes.iter().any(|p| short.starts_with(p))
+        || suffixes.iter().any(|s| short.ends_with(s))
+        || matches!(
+            short,
+            "ls" | "dir"
+                | "tree"
+                | "grep"
+                | "glob"
+                | "status"
+                | "schema"
+                | "query"
+                | "list_resources"
+                | "read_resource"
+        )
 }
 
 fn parse_tool_call_meta(name: &str, input: &Value) -> Option<TrackedToolCall> {
@@ -86,11 +173,7 @@ fn parse_tool_call_meta(name: &str, input: &Value) -> Option<TrackedToolCall> {
         lower.as_str(),
         "read" | "read_file" | "view_file" | "tinkr_read" | "get_file_contents"
     ) {
-        let path = input["file_path"]
-            .as_str()
-            .or_else(|| input["path"].as_str())
-            .or_else(|| input["Path"].as_str())?
-            .to_string();
+        let path = extract_path_arg(input)?;
         let start = input["start_line"]
             .as_u64()
             .or_else(|| input["StartLine"].as_u64())
@@ -109,19 +192,143 @@ fn parse_tool_call_meta(name: &str, input: &Value) -> Option<TrackedToolCall> {
         };
         return Some(TrackedToolCall::Read { path, range });
     }
-    if matches!(lower.as_str(), "write" | "write_file" | "create_file") {
-        let path = input["file_path"]
+    if matches!(
+        lower.as_str(),
+        "bash" | "powershell" | "run_command" | "shell" | "exec_command" | "terminal"
+    ) {
+        let cmd = input["command"]
             .as_str()
-            .or_else(|| input["path"].as_str())
-            .or_else(|| input["Path"].as_str())?
-            .to_string();
+            .or_else(|| input["CommandLine"].as_str())
+            .or_else(|| input["cmd"].as_str())
+            .or_else(|| input["script"].as_str())?;
+        if let Some((path, range)) = read_dedup::extract_shell_read(cmd) {
+            return Some(TrackedToolCall::Read { path, range });
+        }
+        if crate::filters::classify::is_segment_read_only(cmd) == Some(true) {
+            return Some(TrackedToolCall::ReadOnlyTool {
+                key: format!("{lower}:{}", cmd.trim()),
+            });
+        }
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "write" | "write_file" | "create_file" | "write_to_file"
+    ) {
+        let path = extract_path_arg(input)?;
         let content = input["content"]
             .as_str()
-            .or_else(|| input["Content"].as_str())?
+            .or_else(|| input["Content"].as_str())
+            .or_else(|| input["CodeContent"].as_str())?
             .to_string();
         return Some(TrackedToolCall::Write { path, content });
     }
+    if matches!(
+        lower.as_str(),
+        "edit"
+            | "edit_file"
+            | "str_replace"
+            | "str_replace_editor"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    ) {
+        let path = extract_path_arg(input)?;
+        let mut edits = Vec::new();
+        if let Some(pair) = extract_edit_pair(input) {
+            edits.push(pair);
+        }
+        for key in ["edits", "Edits", "ReplacementChunks"] {
+            if let Some(arr) = input[key].as_array() {
+                for item in arr {
+                    if let Some(pair) = extract_edit_pair(item) {
+                        edits.push(pair);
+                    }
+                }
+            }
+        }
+        return Some(TrackedToolCall::Edit { path, edits });
+    }
+    if matches!(
+        lower.as_str(),
+        "apply_patch" | "patch_file" | "delete_file" | "remove_file"
+    ) {
+        let mut paths = Vec::new();
+        if let Some(p) = extract_path_arg(input) {
+            paths.push(p);
+        }
+        let patch_text = input["patch"]
+            .as_str()
+            .or_else(|| input["input"].as_str())
+            .or_else(|| input["diff"].as_str())
+            .map(str::to_string);
+        return Some(TrackedToolCall::Patch { paths, patch_text });
+    }
+    if is_read_only_mcp_tool(&lower) {
+        let args_canon = serde_json::to_string(input).unwrap_or_default();
+        return Some(TrackedToolCall::ReadOnlyTool {
+            key: format!("{lower}:{args_canon}"),
+        });
+    }
     None
+}
+
+fn apply_tracked_call_to_cache(cache: &mut ReadCache, call: &TrackedToolCall) {
+    match call {
+        TrackedToolCall::Write { path, content } => {
+            cache.record_baseline(path, content, None, SnapshotOrigin::AgentEdit);
+        }
+        TrackedToolCall::Edit { path, edits } => {
+            if edits.is_empty() {
+                cache.invalidate(path);
+                return;
+            }
+            for (old_s, new_s, all) in edits {
+                if !cache.apply_str_replace(path, old_s, new_s, *all) {
+                    break;
+                }
+            }
+        }
+        TrackedToolCall::Patch { paths, patch_text } => {
+            for p in paths {
+                cache.invalidate(p);
+            }
+            if let Some(pt) = patch_text {
+                cache.apply_patch_invalidation(pt);
+            }
+        }
+        TrackedToolCall::Read { .. } | TrackedToolCall::ReadOnlyTool { .. } => {}
+    }
+}
+
+fn record_tracked_result_baseline(cache: &mut ReadCache, call: &TrackedToolCall, text: &str) {
+    match call {
+        TrackedToolCall::Read { path, range } => {
+            cache.record_baseline(path, text, *range, SnapshotOrigin::Read);
+        }
+        TrackedToolCall::ReadOnlyTool { key } => {
+            cache.record_tool_output(key, text);
+        }
+        _ => {}
+    }
+}
+
+fn observe_tracked_result(
+    cache: &mut ReadCache,
+    call: &TrackedToolCall,
+    text: &str,
+    tok: TokenizerKind,
+    recall: Option<&RecallStore>,
+    unicode: bool,
+) -> Option<DedupHit> {
+    match call {
+        TrackedToolCall::Read { path, range } => {
+            cache.observe_read(path, text.as_bytes(), *range, tok, recall, unicode)
+        }
+        TrackedToolCall::ReadOnlyTool { key } => {
+            cache.observe_tool_output(key, text.as_bytes(), tok, recall, unicode)
+        }
+        _ => None,
+    }
 }
 
 fn extract_tool_result_str(b: &Value) -> Option<&str> {
@@ -204,15 +411,8 @@ impl ProviderAdapter for AnthropicAdapter {
                     for b in blocks {
                         if b["type"].as_str() == Some("tool_use") {
                             if let Some(id) = b["id"].as_str() {
-                                if let Some(TrackedToolCall::Write { path, content }) =
-                                    tool_uses.get(id)
-                                {
-                                    read_cache.record_baseline(
-                                        path,
-                                        content,
-                                        None,
-                                        SnapshotOrigin::AgentEdit,
-                                    );
+                                if let Some(call) = tool_uses.get(id) {
+                                    apply_tracked_call_to_cache(&mut read_cache, call);
                                 }
                             }
                         } else if b["type"].as_str() == Some("tool_result")
@@ -221,15 +421,8 @@ impl ProviderAdapter for AnthropicAdapter {
                             if let (Some(id), Some(txt)) =
                                 (b["tool_use_id"].as_str(), extract_tool_result_str(b))
                             {
-                                if let Some(TrackedToolCall::Read { path, range }) =
-                                    tool_uses.get(id)
-                                {
-                                    read_cache.record_baseline(
-                                        path,
-                                        txt,
-                                        *range,
-                                        SnapshotOrigin::Read,
-                                    );
+                                if let Some(call) = tool_uses.get(id) {
+                                    record_tracked_result_baseline(&mut read_cache, call, txt);
                                 }
                             }
                         }
@@ -244,15 +437,8 @@ impl ProviderAdapter for AnthropicAdapter {
                     for b in blocks.iter_mut() {
                         if b["type"].as_str() == Some("tool_use") {
                             if let Some(id) = b["id"].as_str() {
-                                if let Some(TrackedToolCall::Write { path, content }) =
-                                    tool_uses.get(id)
-                                {
-                                    read_cache.record_baseline(
-                                        path,
-                                        content,
-                                        None,
-                                        SnapshotOrigin::AgentEdit,
-                                    );
+                                if let Some(call) = tool_uses.get(id) {
+                                    apply_tracked_call_to_cache(&mut read_cache, call);
                                 }
                             }
                             continue;
@@ -262,22 +448,17 @@ impl ProviderAdapter for AnthropicAdapter {
                         {
                             continue;
                         }
-                        let read_meta = b["tool_use_id"]
+                        let tracked_call = b["tool_use_id"]
                             .as_str()
                             .filter(|_| b["is_error"].as_bool() != Some(true))
-                            .and_then(|id| match tool_uses.get(id) {
-                                Some(TrackedToolCall::Read { path, range }) => {
-                                    Some((path.clone(), *range))
-                                }
-                                _ => None,
-                            });
+                            .and_then(|id| tool_uses.get(id).cloned());
 
                         if let Some(s) = b["content"].as_str().map(str::to_string) {
-                            if let Some((ref path, range)) = read_meta {
-                                if let Some(hit) = read_cache.observe_read(
-                                    path,
-                                    s.as_bytes(),
-                                    range,
+                            if let Some(ref call) = tracked_call {
+                                if let Some(hit) = observe_tracked_result(
+                                    &mut read_cache,
+                                    call,
+                                    &s,
                                     self.tokenizer(),
                                     recall,
                                     unicode,
@@ -305,11 +486,11 @@ impl ProviderAdapter for AnthropicAdapter {
                                     && ib.get("cache_control").is_none()
                                 {
                                     if let Some(s) = ib["text"].as_str().map(str::to_string) {
-                                        if let Some((ref path, range)) = read_meta {
-                                            if let Some(hit) = read_cache.observe_read(
-                                                path,
-                                                s.as_bytes(),
-                                                range,
+                                        if let Some(ref call) = tracked_call {
+                                            if let Some(hit) = observe_tracked_result(
+                                                &mut read_cache,
+                                                call,
+                                                &s,
                                                 self.tokenizer(),
                                                 recall,
                                                 unicode,
@@ -461,15 +642,8 @@ impl ProviderAdapter for OpenAiAdapter {
                 if let Some(tcs) = m["tool_calls"].as_array() {
                     for tc in tcs {
                         if let Some(id) = tc["id"].as_str() {
-                            if let Some(TrackedToolCall::Write { path, content }) =
-                                tool_calls.get(id)
-                            {
-                                read_cache.record_baseline(
-                                    path,
-                                    content,
-                                    None,
-                                    SnapshotOrigin::AgentEdit,
-                                );
+                            if let Some(call) = tool_calls.get(id) {
+                                apply_tracked_call_to_cache(&mut read_cache, call);
                             }
                         }
                     }
@@ -477,8 +651,8 @@ impl ProviderAdapter for OpenAiAdapter {
                 if m["role"].as_str() == Some("tool") {
                     if let (Some(id), Some(s)) = (m["tool_call_id"].as_str(), m["content"].as_str())
                     {
-                        if let Some(TrackedToolCall::Read { path, range }) = tool_calls.get(id) {
-                            read_cache.record_baseline(path, s, *range, SnapshotOrigin::Read);
+                        if let Some(call) = tool_calls.get(id) {
+                            record_tracked_result_baseline(&mut read_cache, call, s);
                         }
                     }
                 }
@@ -487,34 +661,22 @@ impl ProviderAdapter for OpenAiAdapter {
                 if let Some(tcs) = m["tool_calls"].as_array() {
                     for tc in tcs {
                         if let Some(id) = tc["id"].as_str() {
-                            if let Some(TrackedToolCall::Write { path, content }) =
-                                tool_calls.get(id)
-                            {
-                                read_cache.record_baseline(
-                                    path,
-                                    content,
-                                    None,
-                                    SnapshotOrigin::AgentEdit,
-                                );
+                            if let Some(call) = tool_calls.get(id) {
+                                apply_tracked_call_to_cache(&mut read_cache, call);
                             }
                         }
                     }
                 }
                 if m["role"].as_str() == Some("tool") {
-                    let read_meta = m["tool_call_id"].as_str().and_then(|id| {
-                        match tool_calls.get(id) {
-                            Some(TrackedToolCall::Read { path, range }) => {
-                                Some((path.clone(), *range))
-                            }
-                            _ => None,
-                        }
-                    });
+                    let tracked_call = m["tool_call_id"]
+                        .as_str()
+                        .and_then(|id| tool_calls.get(id).cloned());
                     if let Some(s) = m["content"].as_str().map(str::to_string) {
-                        if let Some((ref path, range)) = read_meta {
-                            if let Some(hit) = read_cache.observe_read(
-                                path,
-                                s.as_bytes(),
-                                range,
+                        if let Some(ref call) = tracked_call {
+                            if let Some(hit) = observe_tracked_result(
+                                &mut read_cache,
+                                call,
+                                &s,
                                 self.tokenizer(),
                                 recall,
                                 unicode,
@@ -540,19 +702,92 @@ impl ProviderAdapter for OpenAiAdapter {
         }
 
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+            let mut fn_calls: HashMap<String, TrackedToolCall> = HashMap::new();
             for item in input.iter() {
                 if item["role"].as_str() == Some("user") {
                     if let Some(s) = extract_text_from_content(&item["content"]) {
                         last_user_text = Some(s);
                     }
+                } else if item["role"].as_str() == Some("assistant") {
+                    let prose = extract_text_from_content(&item["content"]).unwrap_or_default();
+                    assistant_prose_tokens
+                        .push(crate::tokenizer::count(&prose, TokenizerKind::Exact).tokens);
+                } else if item["type"].as_str() == Some("function_call") {
+                    let cid = item["call_id"]
+                        .as_str()
+                        .or_else(|| item["id"].as_str());
+                    let name = item["name"].as_str();
+                    let args_val = item["arguments"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .or_else(|| item.get("arguments").filter(|v| v.is_object()).cloned());
+                    if let (Some(cid), Some(name), Some(av)) = (cid, name, args_val) {
+                        if let Some(meta) = parse_tool_call_meta(name, &av) {
+                            fn_calls.insert(cid.to_string(), meta);
+                        }
+                    }
                 }
             }
-            let start = input.len().saturating_sub(4);
-            for item in input.iter_mut().skip(start) {
+
+            let mut split = input.len();
+            while split > 0 && input[split - 1]["type"].as_str() == Some("function_call_output") {
+                split -= 1;
+            }
+            while split > 0 && input[split - 1]["type"].as_str() == Some("function_call") {
+                split -= 1;
+            }
+
+            let mut read_cache = ReadCache::default();
+            for item in input.iter().take(split) {
+                if item["type"].as_str() == Some("function_call") {
+                    if let Some(cid) = item["call_id"].as_str().or_else(|| item["id"].as_str()) {
+                        if let Some(call) = fn_calls.get(cid) {
+                            apply_tracked_call_to_cache(&mut read_cache, call);
+                        }
+                    }
+                } else if item["type"].as_str() == Some("function_call_output") {
+                    if let (Some(cid), Some(s)) =
+                        (item["call_id"].as_str(), item["output"].as_str())
+                    {
+                        if let Some(call) = fn_calls.get(cid) {
+                            record_tracked_result_baseline(&mut read_cache, call, s);
+                        }
+                    }
+                }
+            }
+
+            for item in input.iter_mut().skip(split) {
+                if item["type"].as_str() == Some("function_call") {
+                    if let Some(cid) = item["call_id"].as_str().or_else(|| item["id"].as_str()) {
+                        if let Some(call) = fn_calls.get(cid) {
+                            apply_tracked_call_to_cache(&mut read_cache, call);
+                        }
+                    }
+                    continue;
+                }
                 if item["type"].as_str() == Some("function_call_output") {
-                    if let Some(s) = item["output"].as_str() {
+                    let tracked_call = item["call_id"]
+                        .as_str()
+                        .and_then(|cid| fn_calls.get(cid).cloned());
+                    if let Some(s) = item["output"].as_str().map(str::to_string) {
+                        if let Some(ref call) = tracked_call {
+                            if let Some(hit) = observe_tracked_result(
+                                &mut read_cache,
+                                call,
+                                &s,
+                                self.tokenizer(),
+                                recall,
+                                unicode,
+                            ) {
+                                before_total += hit.before;
+                                after_total += hit.after;
+                                item["output"] = Value::String(hit.text);
+                                changed = true;
+                                continue;
+                            }
+                        }
                         if let Some(c) =
-                            compress::compress_tool_result(s, self.tokenizer(), recall, unicode)
+                            compress::compress_tool_result(&s, self.tokenizer(), recall, unicode)
                         {
                             before_total += c.before;
                             after_total += c.after;
@@ -590,21 +825,22 @@ impl ProviderAdapter for OpenAiAdapter {
                             .is_some_and(|t| t.contains("Response style (Tinkr):"))
                 });
                 if !already {
-                    if let Some(sys) = msgs
-                        .iter_mut()
-                        .rev()
-                        .find(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
-                    {
+                    if let Some(sys) = msgs.iter_mut().rev().find(|m| {
+                        matches!(m["role"].as_str(), Some("system" | "developer"))
+                            && !has_cache_control(m)
+                    }) {
                         if let Some(s) = sys["content"].as_str() {
-                            let next = say_less::append_to_system(
-                                s,
-                                self.billing_kind,
-                                last_user_text.as_deref(),
-                            );
-                            if next != s {
-                                sys["content"] = Value::String(next);
-                                say_less_applied = true;
-                                changed = true;
+                            if !crate::overlap::has_foreign_voice_rule(s) {
+                                let next = say_less::append_to_system(
+                                    s,
+                                    self.billing_kind,
+                                    last_user_text.as_deref(),
+                                );
+                                if next != s {
+                                    sys["content"] = Value::String(next);
+                                    say_less_applied = true;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -618,6 +854,22 @@ impl ProviderAdapter for OpenAiAdapter {
 
 pub struct GeminiAdapter {
     pub vertex: bool,
+}
+
+fn gemini_response_key(resp: &serde_json::Map<String, Value>) -> Option<String> {
+    for preferred in ["output", "content", "result", "text"] {
+        if resp.get(preferred).and_then(Value::as_str).is_some() {
+            return Some(preferred.to_string());
+        }
+    }
+    let string_keys: Vec<&String> = resp
+        .iter()
+        .filter_map(|(k, v)| v.is_string().then_some(k))
+        .collect();
+    if string_keys.len() == 1 {
+        return Some(string_keys[0].clone());
+    }
+    None
 }
 
 impl ProviderAdapter for GeminiAdapter {
@@ -667,30 +919,123 @@ impl ProviderAdapter for GeminiAdapter {
                     }
                     assistant_prose_tokens
                         .push(crate::tokenizer::count(&text_buf, TokenizerKind::Exact).tokens);
-                }
-            }
-            if let Some(last) = contents.last() {
-                if let Some(parts) = last["parts"].as_array() {
-                    for p in parts {
-                        if let Some(t) = p["text"].as_str() {
-                            last_user_text = Some(t.to_string());
+                } else if item["role"].as_str() == Some("user") {
+                    if let Some(parts) = item["parts"].as_array() {
+                        for p in parts {
+                            if let Some(t) = p["text"].as_str() {
+                                last_user_text = Some(t.to_string());
+                            }
                         }
                     }
                 }
             }
+
             let start = contents.len().saturating_sub(2);
+            let mut by_id: HashMap<String, TrackedToolCall> = HashMap::new();
+            let mut by_name: HashMap<String, VecDeque<TrackedToolCall>> = HashMap::new();
+            let mut read_cache = ReadCache::default();
+
+            let take_call = |fr: &Value,
+                             by_id: &mut HashMap<String, TrackedToolCall>,
+                             by_name: &mut HashMap<String, VecDeque<TrackedToolCall>>|
+             -> Option<TrackedToolCall> {
+                if let Some(id) = fr["id"].as_str() {
+                    if let Some(c) = by_id.remove(id) {
+                        return Some(c);
+                    }
+                }
+                if let Some(name) = fr["name"].as_str() {
+                    if let Some(q) = by_name.get_mut(name) {
+                        return q.pop_front();
+                    }
+                }
+                None
+            };
+
+            for c in contents.iter().take(start) {
+                if let Some(parts) = c["parts"].as_array() {
+                    for p in parts {
+                        if let Some(fc) = p.get("functionCall") {
+                            if let Some(name) = fc["name"].as_str() {
+                                if let Some(meta) = parse_tool_call_meta(name, &fc["args"]) {
+                                    apply_tracked_call_to_cache(&mut read_cache, &meta);
+                                    if let Some(id) = fc["id"].as_str() {
+                                        by_id.insert(id.to_string(), meta);
+                                    } else {
+                                        by_name
+                                            .entry(name.to_string())
+                                            .or_default()
+                                            .push_back(meta);
+                                    }
+                                }
+                            }
+                        } else if let Some(fr) = p.get("functionResponse") {
+                            let call = take_call(fr, &mut by_id, &mut by_name);
+                            if let Some(call) = call {
+                                if let Some(map) = fr.get("response").and_then(Value::as_object) {
+                                    if let Some(k) = gemini_response_key(map) {
+                                        if let Some(s) = map[&k].as_str() {
+                                            record_tracked_result_baseline(
+                                                &mut read_cache,
+                                                &call,
+                                                s,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for c in contents.iter_mut().skip(start) {
                 if let Some(parts) = c.get_mut("parts").and_then(Value::as_array_mut) {
                     for p in parts.iter_mut() {
-                        if let Some(resp) = p
-                            .get_mut("functionResponse")
-                            .and_then(|fr| fr.get_mut("response"))
-                        {
-                            if let Some(map) = resp.as_object_mut() {
-                                for (_, val) in map.iter_mut() {
-                                    if let Some(s) = val.as_str() {
+                        if let Some(fc) = p.get("functionCall") {
+                            if let Some(name) = fc["name"].as_str() {
+                                if let Some(meta) = parse_tool_call_meta(name, &fc["args"]) {
+                                    apply_tracked_call_to_cache(&mut read_cache, &meta);
+                                    if let Some(id) = fc["id"].as_str() {
+                                        by_id.insert(id.to_string(), meta);
+                                    } else {
+                                        by_name
+                                            .entry(name.to_string())
+                                            .or_default()
+                                            .push_back(meta);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(fr) = p.get_mut("functionResponse") {
+                            let tracked_call = take_call(fr, &mut by_id, &mut by_name);
+                            if let Some(resp_map) =
+                                fr.get_mut("response").and_then(Value::as_object_mut)
+                            {
+                                let primary_key = gemini_response_key(resp_map);
+                                for (k, val) in resp_map.iter_mut() {
+                                    if let Some(s) = val.as_str().map(str::to_string) {
+                                        if primary_key.as_deref() == Some(k.as_str()) {
+                                            if let Some(ref call) = tracked_call {
+                                                if let Some(hit) = observe_tracked_result(
+                                                    &mut read_cache,
+                                                    call,
+                                                    &s,
+                                                    self.tokenizer(),
+                                                    recall,
+                                                    unicode,
+                                                ) {
+                                                    before_total += hit.before;
+                                                    after_total += hit.after;
+                                                    *val = Value::String(hit.text);
+                                                    changed = true;
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         if let Some(res) = compress::compress_tool_result(
-                                            s,
+                                            &s,
                                             self.tokenizer(),
                                             recall,
                                             unicode,

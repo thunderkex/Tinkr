@@ -81,8 +81,17 @@ pub fn canonical_file_key(path: &str) -> String {
 
 fn make_entry_key(canon_path: &str, range: Option<(usize, usize)>) -> String {
     match range {
+        Some((s, usize::MAX)) => format!("{canon_path}#{s}:eof"),
         Some((s, e)) => format!("{canon_path}#{s}:{e}"),
         None => canon_path.to_string(),
+    }
+}
+
+fn format_scope_note(range: Option<(usize, usize)>) -> String {
+    match range {
+        Some((s, usize::MAX)) => format!("lines {s}..eof "),
+        Some((s, e)) => format!("lines {s}..{e} "),
+        None => String::new(),
     }
 }
 
@@ -399,6 +408,76 @@ impl ReadCache {
         self.next_seq
     }
 
+    fn invalidate_ranges(&mut self, canon: &str) {
+        let prefix = format!("{canon}#");
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    pub fn invalidate(&mut self, path: &str) {
+        let canon = canonical_file_key(path);
+        if canon.is_empty() {
+            return;
+        }
+        self.entries.remove(&canon);
+        self.invalidate_ranges(&canon);
+    }
+
+    pub fn apply_str_replace(
+        &mut self,
+        path: &str,
+        old_str: &str,
+        new_str: &str,
+        replace_all: bool,
+    ) -> bool {
+        let canon = canonical_file_key(path);
+        if canon.is_empty() {
+            return false;
+        }
+        self.invalidate_ranges(&canon);
+        let old_lf = normalize_lf(old_str);
+        if old_lf.is_empty() {
+            self.entries.remove(&canon);
+            return false;
+        }
+        if let Some(prev) = self.entries.get(&canon).cloned() {
+            if prev.text.contains(&old_lf) {
+                let new_lf = normalize_lf(new_str);
+                let updated = if replace_all {
+                    prev.text.replace(&old_lf, &new_lf)
+                } else {
+                    prev.text.replacen(&old_lf, &new_lf, 1)
+                };
+                self.record_baseline(path, &updated, None, SnapshotOrigin::AgentEdit);
+                return true;
+            }
+        }
+        self.entries.remove(&canon);
+        false
+    }
+
+    pub fn apply_patch_invalidation(&mut self, patch_text: &str) {
+        for l in patch_text.lines() {
+            let t = l.trim();
+            for pfx in [
+                "*** Update File: ",
+                "*** Add File: ",
+                "*** Delete File: ",
+                "+++ b/",
+                "--- a/",
+                "+++ ",
+                "--- ",
+            ] {
+                if let Some(rest) = t.strip_prefix(pfx) {
+                    let p = rest.split('\t').next().unwrap_or(rest).trim();
+                    if !p.is_empty() && p != "/dev/null" {
+                        self.invalidate(p);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn record_baseline(
         &mut self,
         path: &str,
@@ -409,6 +488,9 @@ impl ReadCache {
         let canon = canonical_file_key(path);
         if canon.is_empty() {
             return;
+        }
+        if range.is_none() && origin == SnapshotOrigin::AgentEdit {
+            self.invalidate_ranges(&canon);
         }
         let lf = normalize_lf(content);
         if lf.len() > MAX_CACHE_BYTES / 2 {
@@ -484,10 +566,7 @@ impl ReadCache {
                     SnapshotOrigin::AgentEdit => "agent edit",
                 };
                 let line_count = lf.lines().count();
-                let scope_note = match range {
-                    Some((s, e)) => format!("lines {s}..{e} "),
-                    None => String::new(),
-                };
+                let scope_note = format_scope_note(range);
                 let candidate = format!(
                     "unchanged {scope_note}since {origin_label} #{} [{}] ({line_count} lines)",
                     prev.seq, prev.hash
@@ -518,10 +597,7 @@ impl ReadCache {
                 SnapshotOrigin::Read => "read",
                 SnapshotOrigin::AgentEdit => "agent edit",
             };
-            let scope_note = match range {
-                Some((s, e)) => format!("lines {s}..{e} "),
-                None => String::new(),
-            };
+            let scope_note = format_scope_note(range);
             let candidate = format!(
                 "changed {scope_note}since {origin_label} #{} [{} -> {}]:\n{diff}",
                 prev.seq, prev.hash, hash
@@ -605,6 +681,102 @@ impl ReadCache {
         }
         None
     }
+
+    pub fn record_tool_output(&mut self, tool_key: &str, content: &str) {
+        if tool_key.is_empty() {
+            return;
+        }
+        let key = format!("tool:{tool_key}");
+        let lf = normalize_lf(content);
+        if lf.len() > MAX_CACHE_BYTES / 2 {
+            return;
+        }
+        let seq = self.bump_seq();
+        let hash = short_hash(&lf);
+        let now = now_ts();
+        self.entries.insert(
+            key,
+            ReadSnapshot {
+                seq,
+                hash,
+                text: lf,
+                range: None,
+                origin: SnapshotOrigin::Read,
+                ts: now,
+            },
+        );
+        self.prune(now);
+    }
+
+    pub fn observe_tool_output(
+        &mut self,
+        tool_key: &str,
+        raw_bytes: &[u8],
+        tok: TokenizerKind,
+        recall: Option<&RecallStore>,
+        unicode: bool,
+    ) -> Option<DedupHit> {
+        if tool_key.is_empty() {
+            return None;
+        }
+        let Ok(raw_str) = std::str::from_utf8(raw_bytes) else {
+            return None;
+        };
+        if crate::compress::has_tinkr_marker(raw_str)
+            || crate::overlap::has_foreign_marker(raw_bytes, &[])
+        {
+            return None;
+        }
+        let key = format!("tool:{tool_key}");
+        let lf = normalize_lf(raw_str);
+        let hash = short_hash(&lf);
+        let cur_seq = self.bump_seq();
+        let now = now_ts();
+        let before = tokenizer::count(raw_str, tok).tokens;
+
+        if let Some(prev) = self.entries.get(&key).cloned() {
+            if prev.hash == hash {
+                if lf.len() <= MAX_CACHE_BYTES / 2 {
+                    self.entries.insert(
+                        key,
+                        ReadSnapshot {
+                            seq: prev.seq,
+                            hash,
+                            text: lf.clone(),
+                            range: None,
+                            origin: SnapshotOrigin::Read,
+                            ts: now,
+                        },
+                    );
+                }
+                if before < defaults::MIN_PAYLOAD_TOKENS {
+                    return None;
+                }
+                let line_count = lf.lines().count();
+                let candidate = format!(
+                    "unchanged tool output since call #{} [{}] ({line_count} lines)",
+                    prev.seq, prev.hash
+                );
+                return finalize_hit(raw_bytes, before, &candidate, tok, recall, unicode);
+            }
+        }
+
+        if lf.len() <= MAX_CACHE_BYTES / 2 {
+            self.entries.insert(
+                key,
+                ReadSnapshot {
+                    seq: cur_seq,
+                    hash,
+                    text: lf,
+                    range: None,
+                    origin: SnapshotOrigin::Read,
+                    ts: now,
+                },
+            );
+            self.prune(now);
+        }
+        None
+    }
 }
 
 fn finalize_hit(
@@ -641,10 +813,74 @@ fn finalize_hit(
 }
 
 pub fn extract_shell_read_path(cmd: &str) -> Option<String> {
+    extract_shell_read(cmd).map(|(p, _)| p)
+}
+
+fn parse_sed_range(expr: &str) -> Option<(usize, usize)> {
+    let body = expr.trim().trim_end_matches('p').trim();
+    if let Some((a, b)) = body.split_once(',') {
+        let s: usize = a.trim().parse().ok()?;
+        let e: usize = if b.trim() == "$" {
+            usize::MAX
+        } else {
+            b.trim().parse().ok()?
+        };
+        (s >= 1 && e >= s).then_some((s, e))
+    } else {
+        let s: usize = body.parse().ok()?;
+        (s >= 1).then_some((s, s))
+    }
+}
+
+fn parse_select_object_range(trailers: &[Vec<String>]) -> Option<Option<(usize, usize)>> {
+    let mut skip: usize = 0;
+    let mut first: Option<usize> = None;
+    for tr in trailers {
+        let bin = tr
+            .first()?
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(bin.as_str(), "select-object" | "select") {
+            return None;
+        }
+        let mut i = 1usize;
+        while i < tr.len() {
+            let a = tr[i].as_str();
+            if a.eq_ignore_ascii_case("-first") {
+                let n: usize = tr.get(i + 1)?.parse().ok()?;
+                if n == 0 {
+                    return None;
+                }
+                first = Some(n);
+                i += 2;
+            } else if a.eq_ignore_ascii_case("-skip") {
+                skip = tr.get(i + 1)?.parse().ok()?;
+                i += 2;
+            } else {
+                return None;
+            }
+        }
+    }
+    match (skip, first) {
+        (s, Some(f)) => Some(Some((s + 1, s.saturating_add(f)))),
+        (s, None) if s > 0 => Some(Some((s + 1, usize::MAX))),
+        _ => Some(None),
+    }
+}
+
+pub fn extract_shell_read(cmd: &str) -> Option<(String, Option<(usize, usize)>)> {
     let segs = crate::filters::classify::command_segments(cmd)?;
     if segs.len() != 1 {
         return None;
     }
+    let trailers = crate::filters::classify::pipe_trailers(cmd).unwrap_or_default();
+    let trailer_range = if trailers.is_empty() {
+        None
+    } else {
+        parse_select_object_range(&trailers)?
+    };
     let words: Vec<&str> = segs[0].split_whitespace().collect();
     if words.len() < 2 {
         return None;
@@ -655,35 +891,157 @@ pub fn extract_shell_read_path(cmd: &str) -> Option<String> {
         .unwrap_or(words[0])
         .trim_end_matches(".exe")
         .to_ascii_lowercase();
-    if !matches!(
-        bin.as_str(),
-        "cat" | "type" | "get-content" | "gc" | "bat"
-    ) {
-        return None;
+
+    match bin.as_str() {
+        "cat" | "type" | "bat" => {
+            if trailer_range.is_some() {
+                return None;
+            }
+            let mut path_arg: Option<&str> = None;
+            for &w in &words[1..] {
+                if w == "--plain" || w == "-p" {
+                    continue;
+                }
+                if w.starts_with('-') || path_arg.is_some() {
+                    return None;
+                }
+                path_arg = Some(w);
+            }
+            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), None))
+        }
+        "get-content" | "gc" => {
+            let mut path_arg: Option<&str> = None;
+            let mut total_count: Option<usize> = None;
+            let mut i = 1;
+            while i < words.len() {
+                let w = words[i];
+                if w.eq_ignore_ascii_case("-path") || w.eq_ignore_ascii_case("-literalpath") {
+                    path_arg = words.get(i + 1).copied();
+                    i += 2;
+                } else if w.eq_ignore_ascii_case("-totalcount")
+                    || w.eq_ignore_ascii_case("-head")
+                    || w.eq_ignore_ascii_case("-first")
+                {
+                    let n: usize = words.get(i + 1)?.parse().ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    total_count = Some(n);
+                    i += 2;
+                } else if w.eq_ignore_ascii_case("-raw") {
+                    i += 1;
+                } else if w.starts_with('-') || path_arg.is_some() {
+                    return None;
+                } else {
+                    path_arg = Some(w);
+                    i += 1;
+                }
+            }
+            let range = match (total_count, trailer_range) {
+                (Some(_), Some(_)) => return None,
+                (Some(n), None) => Some((1, n)),
+                (None, r) => r,
+            };
+            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), range))
+        }
+        "head" => {
+            if trailer_range.is_some() {
+                return None;
+            }
+            let mut count: usize = 10;
+            let mut path_arg: Option<&str> = None;
+            let mut i = 1;
+            while i < words.len() {
+                let w = words[i];
+                if w == "-n" || w == "--lines" {
+                    let v = words.get(i + 1)?;
+                    if v.starts_with('-') {
+                        return None;
+                    }
+                    count = v.parse().ok()?;
+                    i += 2;
+                } else if let Some(rest) = w.strip_prefix("--lines=") {
+                    if rest.starts_with('-') {
+                        return None;
+                    }
+                    count = rest.parse().ok()?;
+                    i += 1;
+                } else if let Some(rest) = w.strip_prefix("-n") {
+                    count = rest.parse().ok()?;
+                    i += 1;
+                } else if w.starts_with('-') && w[1..].bytes().all(|b| b.is_ascii_digit()) {
+                    count = w[1..].parse().ok()?;
+                    i += 1;
+                } else if w.starts_with('-') || path_arg.is_some() {
+                    return None;
+                } else {
+                    path_arg = Some(w);
+                    i += 1;
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), Some((1, count))))
+        }
+        "tail" => {
+            if trailer_range.is_some() {
+                return None;
+            }
+            let mut start: Option<usize> = None;
+            let mut path_arg: Option<&str> = None;
+            let mut i = 1;
+            while i < words.len() {
+                let w = words[i];
+                if w == "-n" || w == "--lines" {
+                    let v = words.get(i + 1)?;
+                    let plus = v.strip_prefix('+')?;
+                    start = Some(plus.parse().ok()?);
+                    i += 2;
+                } else if let Some(rest) = w.strip_prefix("--lines=+") {
+                    start = Some(rest.parse().ok()?);
+                    i += 1;
+                } else if let Some(rest) = w.strip_prefix("-n+") {
+                    start = Some(rest.parse().ok()?);
+                    i += 1;
+                } else if w.starts_with('-') || path_arg.is_some() {
+                    return None;
+                } else {
+                    path_arg = Some(w);
+                    i += 1;
+                }
+            }
+            let s = start.filter(|&n| n >= 1)?;
+            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), Some((s, usize::MAX))))
+        }
+        "sed" => {
+            if trailer_range.is_some() {
+                return None;
+            }
+            let mut has_n = false;
+            let mut expr: Option<&str> = None;
+            let mut path_arg: Option<&str> = None;
+            for &w in &words[1..] {
+                if w == "-n" || w == "--quiet" || w == "--silent" {
+                    has_n = true;
+                } else if w.starts_with('-') {
+                    return None;
+                } else if expr.is_none() {
+                    expr = Some(w);
+                } else if path_arg.is_none() {
+                    path_arg = Some(w);
+                } else {
+                    return None;
+                }
+            }
+            if !has_n {
+                return None;
+            }
+            let range = parse_sed_range(expr?)?;
+            path_arg.map(|p| (p.trim_matches(['\'', '"']).to_string(), Some(range)))
+        }
+        _ => None,
     }
-    let mut path_arg: Option<&str> = None;
-    let mut i = 1;
-    while i < words.len() {
-        let w = words[i];
-        if w.eq_ignore_ascii_case("-path") || w.eq_ignore_ascii_case("-literalpath") {
-            path_arg = words.get(i + 1).copied();
-            i += 2;
-            continue;
-        }
-        if w.eq_ignore_ascii_case("-raw") || w == "--plain" || w == "-p" {
-            i += 1;
-            continue;
-        }
-        if w.starts_with('-') {
-            return None;
-        }
-        if path_arg.is_some() {
-            return None;
-        }
-        path_arg = Some(w);
-        i += 1;
-    }
-    path_arg.map(|p| p.trim_matches(['\'', '"']).to_string())
 }
 
 #[cfg(test)]
