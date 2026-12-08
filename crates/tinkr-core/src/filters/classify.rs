@@ -202,6 +202,11 @@ fn parse_cmd(cmd: &str) -> ParsedCmd {
                         flush_word(&mut chains, &mut cur, &mut have);
                         chains.push(vec![vec![]]);
                         i += 1;
+                    } else if !have
+                        && chains
+                            .last()
+                            .is_some_and(|p| p.last().is_some_and(Vec::is_empty))
+                    {
                     } else {
                         shaped = true;
                     }
@@ -348,6 +353,14 @@ mod tests {
         assert_eq!(
             classify("C:\\Program Files\\Git\\cmd\\git.exe diff"),
             Some(Kind::GitDiff)
+        );
+        assert_eq!(
+            classify("& \"C:\\Program Files\\Git\\cmd\\git.exe\" diff"),
+            Some(Kind::GitDiff)
+        );
+        assert_eq!(
+            classify("& C:\\Program Files\\Git\\cmd\\git.exe status"),
+            Some(Kind::GitStatus)
         );
         assert_eq!(
             classify("\"C:\\Program Files\\Git\\cmd\\git.exe\" diff"),

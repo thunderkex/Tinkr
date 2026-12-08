@@ -339,6 +339,30 @@ fn unwrap_runners(words: &[String]) -> (&[String], bool) {
             }
             continue;
         }
+        if b == "dotnet" && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("exec")) {
+            i += 2;
+            while i < words.len() {
+                let a = words[i].as_str();
+                if matches!(
+                    a,
+                    "--runtimeconfig"
+                        | "--depsfile"
+                        | "--additionalprobingpath"
+                        | "--additional-deps"
+                        | "--fx-version"
+                ) {
+                    i += 2;
+                } else if a == "--" {
+                    i += 1;
+                    break;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
         if matches!(b.as_str(), "docker" | "podman" | "docker-compose" | "kubectl" | "k") {
             let mut j = i + 1;
             if b == "docker" && words.get(j).is_some_and(|n| n.eq_ignore_ascii_case("compose")) {
