@@ -303,7 +303,7 @@ fn elide_base64_or_data_uri(s: &str) -> Option<String> {
 }
 
 fn compress_inner_string(s: &str, depth: usize) -> Option<String> {
-    if depth >= MAX_INNER_COMPRESS_DEPTH || s.len() < 1200 {
+    if depth >= MAX_INNER_COMPRESS_DEPTH || s.len() < 800 {
         return None;
     }
     if let Some(elided) = elide_base64_or_data_uri(s) {

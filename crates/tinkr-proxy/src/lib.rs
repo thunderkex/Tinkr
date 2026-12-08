@@ -433,12 +433,25 @@ async fn proxy_request(
     };
 
     let provider_hint = parse_provider(&route.provider);
+    let bypassed = state.cfg.paths.as_ref().is_some_and(|p| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if tinkr_core::scope::is_paused(&p.config, &cwd) {
+            return true;
+        }
+        let health = tinkr_core::auto::HealthState::load(&p.data.join("health.json"));
+        if health.is_disabled(&format!("send_less:{route_name}")) {
+            return true;
+        }
+        Ledger::open(&p.ledger_db())
+            .ok()
+            .is_some_and(|l| tinkr_core::auto::is_net_negative_disabled(&l, route_name))
+    });
     let recall = state
         .cfg
         .paths
         .as_ref()
         .and_then(|p| RecallStore::open(&p.recall_dir()).ok());
-    let transformed = if method == hyper::Method::POST && !raw_bytes.is_empty() {
+    let transformed = if !bypassed && method == hyper::Method::POST && !raw_bytes.is_empty() {
         adapters::transform_request(provider_hint, &rest, &raw_bytes, recall.as_ref(), false)
     } else {
         adapters::TransformResult {
