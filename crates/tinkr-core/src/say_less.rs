@@ -60,19 +60,86 @@ pub fn should_apply(billing: Billing) -> bool {
 
 pub fn user_needs_full_explanation(user_prompt: &str) -> bool {
     let lower = user_prompt.to_lowercase();
+    if (lower.contains("how does ") && lower.contains(" work"))
+        || (lower.contains("why does ") && lower.contains(" happen"))
+    {
+        return true;
+    }
     [
+        "deep dive",
+        "root cause analysis",
+        "postmortem",
+        "post-mortem",
+        "literature review",
+        "compare and contrast",
+        "benchmark report",
+        "analyze ",
+        "analyse ",
+        "research ",
+        "investigate why",
+        "explain why",
+        "explain how",
+        "walkthrough",
+        "walk through",
+        "teach me",
+        "tutorial",
+        "primer on",
+        "write a blog",
+        "write an article",
+        "write an essay",
+        "write a report",
+        "write a rfc",
+        "write an rfc",
+        "write documentation",
+        "draft an email",
+        "draft a proposal",
+        "draft a memo",
+        "design doc",
+        "technical spec",
+        "cover letter",
+        "newsletter",
+        "documentation for",
+        "write a readme",
+        "readme for",
+        "architecture",
+        "architectural",
+        "system design",
+        "trade-off",
+        "tradeoff",
+        "pros/cons",
+        "pros and cons",
+        "compare options",
+        "which approach",
+        "recommend between",
+        "evaluate options",
+        "migration strategy",
+        "scaling strategy",
+        "help me decide",
         "confused",
         "don't understand",
         "do not understand",
-        "explain in detail",
+        "unclear",
+        "lost me",
+        "not sure how",
+        "not sure what",
+        "not sure which",
+        "ambiguous",
+        "clarify",
+        "what do you mean",
+        "eli5",
         "step by step",
         "step-by-step",
         "walk me through",
-        "eli5",
+        "explain in detail",
         "security warning",
         "security audit",
         "threat model",
         "vulnerability",
+        "gdpr",
+        "hipaa",
+        "compliance",
+        "privacy policy",
+        "legal",
         "force-push",
         "force push",
         "drop table",
@@ -80,11 +147,10 @@ pub fn user_needs_full_explanation(user_prompt: &str) -> bool {
         "rm -rf",
         "reset --hard",
         "delete production",
-        "not sure which",
-        "pros and cons",
-        "what are the tradeoffs",
-        "help me decide",
-        "ambiguous",
+        "wipe database",
+        "truncate table",
+        "rotate keys",
+        "revoke credentials",
     ]
     .iter()
     .any(|p| lower.contains(p))
@@ -183,11 +249,30 @@ mod tests {
             "Should I run git push --force-push or reset --hard?",
             "Run a security audit on auth.rs",
             "I'm not sure which design to pick, what are the tradeoffs?",
+            "Do a deep dive root cause analysis of this outage",
+            "Write a blog post and technical spec for the migration",
+            "Propose a system design architecture and migration strategy",
+            "How does Raft consensus work in etcd?",
+            "Review our GDPR compliance and privacy policy",
         ] {
             assert_eq!(
                 append_to_system("sys", Billing::PerToken, Some(prompt)),
                 "sys",
                 "expected full-sentence bypass for: {prompt}"
+            );
+        }
+        for operational in [
+            "fix bug",
+            "run cargo test",
+            "check status",
+            "write a unit test for foo",
+            "refactor parse_header",
+            "next step",
+        ] {
+            let applied = append_to_system("sys", Billing::PerToken, Some(operational));
+            assert!(
+                applied.starts_with("sys\n\nResponse style (Tinkr):"),
+                "expected terse rule for operational prompt: {operational}"
             );
         }
         let applied = append_to_system("sys", Billing::PerToken, Some("fix bug"));
