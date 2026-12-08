@@ -96,6 +96,64 @@ pub fn looks_like_logs(text: &str) -> bool {
     total >= 5 && hits * 2 >= total
 }
 
+pub fn is_trace_continuation(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let indented = line.starts_with("  ") || line.starts_with('\t');
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("caused by:")
+        || lower.starts_with("traceback (most recent call last):")
+        || lower.starts_with("during handling of the above exception")
+        || lower.starts_with("the above exception was the direct cause")
+        || lower.starts_with("stack backtrace:")
+        || lower.starts_with("goroutine ")
+    {
+        return true;
+    }
+    if indented
+        && (t.starts_with("at ")
+            || t.starts_with("File \"")
+            || t.starts_with("in ")
+            || t.starts_with('|')
+            || t.starts_with('^')
+            || t.starts_with('~')
+            || t.starts_with("-->")
+            || t.starts_with("note:")
+            || t.starts_with("help:")
+            || t.starts_with("... ")
+            || t.starts_with("0x")
+            || t.contains(".rs:")
+            || t.contains(".py\", line ")
+            || t.contains(".go:")
+            || t.contains(".ts:")
+            || t.contains(".js:")
+            || t.contains(".java:")
+            || t.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .count()
+                > 0
+                && t.contains(": "))
+    {
+        return true;
+    }
+    false
+}
+
+fn looks_like_trace_header(line: &str) -> bool {
+    let t = line.trim();
+    let lower = t.to_ascii_lowercase();
+    t.starts_with("---- ")
+        || t.starts_with("thread '")
+        || lower.starts_with("goroutine ")
+        || lower.starts_with("traceback ")
+        || t.starts_with("File \"")
+        || lower.contains("panicked")
+        || lower.contains("exception")
+        || verify::is_critical(t)
+}
+
 pub fn dedup_lines_preserving_outliers(text: &str) -> String {
     dedup_lines_with_rarity(text, 3)
 }
@@ -172,6 +230,52 @@ pub fn dedup_lines_with_rarity(text: &str, max_rare_freq: usize) -> String {
         }
         if l.len() > len_outlier_threshold {
             keep[line_idx] = true;
+        }
+    }
+
+    let base_keep = keep.clone();
+    for (pos_in_ne, &line_idx) in non_empty_indices.iter().enumerate() {
+        if !base_keep[line_idx] {
+            continue;
+        }
+        let l = raw_lines[line_idx];
+        let is_err_anchor = verify::is_critical(l) || !verify::critical_lines(l).is_empty();
+        if !is_err_anchor {
+            continue;
+        }
+        if pos_in_ne > 0 {
+            let prev_idx = non_empty_indices[pos_in_ne - 1];
+            if line_idx.saturating_sub(prev_idx) <= 2 && looks_like_trace_header(raw_lines[prev_idx])
+            {
+                keep[prev_idx] = true;
+            }
+        }
+        let mut blanks_bridged = 0usize;
+        let limit = (line_idx + 60).min(raw_lines.len());
+        let mut j = line_idx + 1;
+        while j < limit {
+            let jl = raw_lines[j];
+            if jl.is_empty() {
+                if blanks_bridged == 0
+                    && j + 1 < limit
+                    && (is_trace_continuation(raw_lines[j + 1])
+                        || verify::is_critical(raw_lines[j + 1]))
+                {
+                    blanks_bridged += 1;
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if is_trace_continuation(jl)
+                || verify::is_critical(jl)
+                || !verify::critical_lines(jl).is_empty()
+            {
+                keep[j] = true;
+                j += 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -289,13 +393,22 @@ fn is_discriminator_key(k: &str) -> bool {
             | "outcome"
             | "code"
             | "http_code"
+            | "http_status"
             | "status_code"
+            | "exit_code"
+            | "returncode"
+            | "return_code"
             | "error"
             | "err"
             | "error_code"
             | "ok"
             | "success"
             | "healthy"
+            | "is_error"
+            | "iserror"
+            | "sqlstate"
+            | "sql_state"
+            | "signal"
             | "event"
             | "phase"
             | "reason"
@@ -359,13 +472,56 @@ pub fn json_value_shape(v: &Value, depth: usize) -> String {
     }
 }
 
+fn is_non_empty_truthy_json(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+pub fn json_kv_is_critical(k: &str, val: &Value) -> bool {
+    let kl = k.to_ascii_lowercase();
+    match kl.as_str() {
+        "ok" | "success" | "succeeded" | "healthy" | "passed" | "valid" => {
+            matches!(val, Value::Bool(false))
+        }
+        "iserror" | "is_error" | "failed" | "has_error" | "has_errors" | "crashed"
+        | "timed_out" | "oom" | "aborted" | "corrupt" => {
+            matches!(val, Value::Bool(true))
+        }
+        "exit_code" | "exitcode" | "returncode" | "return_code" | "exit_status"
+        | "error_count" | "failed_count" | "failure_count" => {
+            val.as_i64().is_some_and(|n| n != 0)
+        }
+        "status" | "status_code" | "statuscode" | "http_status" | "http_code" | "code"
+        | "response_code" => {
+            val.as_u64().is_some_and(|n| (400..=599).contains(&n))
+                || json_contains_critical(val)
+        }
+        "error" | "errors" | "err" | "exception" | "failure" | "failures" | "warning"
+        | "warnings" | "traceback" | "stack" | "stacktrace" | "stack_trace" | "stderr"
+        | "fault" | "sqlstate" | "sql_state" | "signal" => is_non_empty_truthy_json(val),
+        _ => {
+            if verify::is_critical(k) {
+                is_non_empty_truthy_json(val)
+            } else {
+                false
+            }
+        }
+    }
+}
+
 pub fn json_contains_critical(v: &Value) -> bool {
     match v {
         Value::String(s) => verify::is_critical(s),
         Value::Array(a) => a.iter().any(json_contains_critical),
         Value::Object(m) => m
             .iter()
-            .any(|(k, val)| verify::is_critical(k) || json_contains_critical(val)),
+            .any(|(k, val)| json_kv_is_critical(k, val) || json_contains_critical(val)),
         _ => false,
     }
 }
@@ -484,4 +640,53 @@ where
         out.push(format!("[{omitted} similar JSONL records omitted]"));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_structured_failure_detection_skips_null_error_fields() {
+        assert!(!json_contains_critical(&json!({
+            "id": 1,
+            "ok": true,
+            "isError": false,
+            "exit_code": 0,
+            "status_code": 200,
+            "error": null,
+            "errors": []
+        })));
+        assert!(json_contains_critical(&json!({"ok": false, "id": 1})));
+        assert!(json_contains_critical(&json!({"isError": true, "id": 2})));
+        assert!(json_contains_critical(&json!({"exit_code": 2})));
+        assert!(json_contains_critical(&json!({"status_code": 503})));
+        assert!(json_contains_critical(&json!({"error": "boom"})));
+    }
+
+    #[test]
+    fn preserves_contiguous_stack_trace_and_caused_by_chains() {
+        let mut log = String::new();
+        for i in 0..80 {
+            log.push_str(&format!("2026-12-01T10:00:{:02}Z INFO ok item {i}\n", i % 60));
+            if i == 40 {
+                log.push_str("thread 'worker' panicked at src/db.rs:88:9:\n");
+                log.push_str("  0: app::db::connect\n");
+                log.push_str("  1: app::main\n");
+                log.push_str("Caused by:\n");
+                log.push_str("  SQLSTATE[08006]: connection refused\n");
+            }
+        }
+        for _ in 0..5 {
+            log.push_str("  0: app::db::connect\n");
+            log.push_str("  1: app::main\n");
+        }
+        let out = dedup_lines_preserving_outliers(&log);
+        assert!(out.contains("thread 'worker' panicked at src/db.rs:88:9:"));
+        assert!(out.contains("  0: app::db::connect"));
+        assert!(out.contains("  1: app::main"));
+        assert!(out.contains("Caused by:"));
+        assert!(out.contains("SQLSTATE[08006]: connection refused"));
+    }
 }
