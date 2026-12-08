@@ -4,7 +4,6 @@ use super::{
     verify,
 };
 use regex::Regex;
-use serde_json::Value;
 use std::sync::LazyLock;
 
 pub fn apply_catalog(rule: &CatalogRule, text: &str, level: u8) -> String {
@@ -83,23 +82,8 @@ pub fn apply_catalog(rule: &CatalogRule, text: &str, level: u8) -> String {
 }
 
 fn apply_auto_structured(text: &str, level: u8) -> String {
-    let trimmed = text.trim();
-    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-        && serde_json::from_str::<Value>(trimmed).is_ok()
-    {
-        if let Some(c) = crate::compress::compress_tool_result(
-            trimmed,
-            crate::tokenizer::TokenizerKind::Exact,
-            None,
-            false,
-        ) {
-            return c.text;
-        }
-    }
-    if crate::outliers::looks_like_logs(text) {
-        let rarity = if level >= 3 { 1 } else { 3 };
-        return crate::outliers::dedup_lines_with_rarity(text, rarity);
+    if let Some((_, compressed)) = crate::compress::compress_body(text, level) {
+        return compressed;
     }
     generic(&table_squeeze(text), true)
 }
@@ -179,8 +163,18 @@ fn drop_lines(text: &str, drop: impl Fn(&str) -> bool, what: &str) -> String {
     let mut out = Vec::new();
     let mut n = 0usize;
     let mut note_at: Option<usize> = None;
+    let mut in_trace = false;
     for l in text.lines() {
-        if drop(l) && !verify::is_critical(l) {
+        let crit = verify::is_critical(l);
+        if crit {
+            in_trace = true;
+        } else if in_trace && crate::outliers::is_trace_continuation(l) {
+            out.push(l.to_string());
+            continue;
+        } else if !l.trim().is_empty() {
+            in_trace = false;
+        }
+        if drop(l) && !crit {
             if note_at.is_none() {
                 note_at = Some(out.len());
                 out.push(String::new());
@@ -271,7 +265,7 @@ fn git_status(text: &str) -> String {
     out.join("\n")
 }
 
-fn is_lockfile(path: &str) -> bool {
+pub(crate) fn is_lockfile(path: &str) -> bool {
     let fname = path.rsplit(['/', '\\']).next().unwrap_or(path);
     matches!(
         fname,
@@ -404,10 +398,20 @@ fn git_diff_with_context(text: &str, keep_context: bool) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut keep = vec![false; lines.len()];
     let mut in_hunk = false;
+    let mut cur_lockfile: Option<String> = None;
     for (i, l) in lines.iter().enumerate() {
-        if l.starts_with("diff --git") || l.starts_with("@@") {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            let path = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|b| b.strip_prefix("b/").or(Some(b)))
+                .unwrap_or(rest);
+            cur_lockfile = is_lockfile(path).then(|| path.to_string());
             keep[i] = true;
-            in_hunk = l.starts_with("@@");
+            in_hunk = false;
+        } else if l.starts_with("@@") {
+            keep[i] = cur_lockfile.is_none();
+            in_hunk = true;
         } else if l.starts_with("--- ")
             || l.starts_with("+++ ")
             || l.starts_with("rename ")
@@ -418,26 +422,54 @@ fn git_diff_with_context(text: &str, keep_context: bool) -> String {
             keep[i] = true;
         } else if l.starts_with("index ") || l.starts_with("similarity ") {
         } else if in_hunk && (l.starts_with('+') || l.starts_with('-') || l.starts_with('\\')) {
-            keep[i] = true;
-            if keep_context {
-                if i > 0 && !lines[i - 1].starts_with(['+', '-', '@']) {
-                    keep[i - 1] = true;
-                }
-                if i + 1 < lines.len() && lines[i + 1].starts_with(' ') {
-                    keep[i + 1] = true;
+            if cur_lockfile.is_none() || verify::is_critical(l) {
+                keep[i] = true;
+                if keep_context {
+                    if i > 0 && !lines[i - 1].starts_with(['+', '-', '@']) {
+                        keep[i - 1] = true;
+                    }
+                    if i + 1 < lines.len() && lines[i + 1].starts_with(' ') {
+                        keep[i + 1] = true;
+                    }
                 }
             }
         } else if !in_hunk {
             keep[i] = true;
         }
     }
-    lines
-        .iter()
-        .zip(keep)
-        .filter(|(_, k)| *k)
-        .map(|(l, _)| *l)
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = Vec::new();
+    let mut lock_omitted = 0usize;
+    let mut lock_name: Option<String> = None;
+    let flush = |out: &mut Vec<String>, cnt: &mut usize, nm: &Option<String>| {
+        if *cnt > 0 {
+            let f = nm.as_deref().unwrap_or("lockfile");
+            out.push(format!("[{cnt} lockfile diff lines omitted in {f}]"));
+            *cnt = 0;
+        }
+    };
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            flush(&mut out, &mut lock_omitted, &lock_name);
+            let path = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|b| b.strip_prefix("b/").or(Some(b)))
+                .unwrap_or(rest);
+            lock_name = is_lockfile(path).then(|| path.to_string());
+        }
+        if keep[i] {
+            flush(&mut out, &mut lock_omitted, &lock_name);
+            out.push((*l).to_string());
+        } else if lock_name.is_some()
+            && (l.starts_with('+') || l.starts_with('-'))
+            && !l.starts_with("--- ")
+            && !l.starts_with("+++ ")
+        {
+            lock_omitted += 1;
+        }
+    }
+    flush(&mut out, &mut lock_omitted, &lock_name);
+    out.join("\n")
 }
 
 static LS_LONG: LazyLock<Regex> = LazyLock::new(|| {
