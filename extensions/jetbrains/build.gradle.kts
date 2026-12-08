@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "dev.tinkr"
-version = providers.gradleProperty("pluginVersion").orElse("0.1.0").get()
+version = providers.gradleProperty("pluginVersion").orElse("1.1.0").get()
 
 kotlin {
     jvmToolchain(21)

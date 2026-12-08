@@ -2,7 +2,7 @@
   "name": "tinkr-companion",
   "displayName": "Tinkr",
   "description": "Status bar token savings & Doctor command for the local Tinkr binary (works in VS Code, Cursor, Windsurf, VSCodium, Trae, Kiro, Antigravity IDE).",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "publisher": "thunderkex",
   "license": "Apache-2.0",
   "icon": "icon.png",
