@@ -70,9 +70,9 @@ See [docs/COEXISTENCE.md](docs/COEXISTENCE.md) for full details on what is read,
 
 ## How It Works (3 Automatic Layers)
 
-1. **Read less** — Declarative TOML CLI filters (`git`, `cargo`, `pytest`, `jest`/`vitest`, `tsc`, `eslint`, `docker`, `kubectl`, `gh`, `aws`, `npm`/`pnpm`/`pip`, `go test`, `rspec`, `Get-ChildItem`/`Select-String`/`Get-Content`), repeated file-read deduplication (hash stubs & unified diffs), and recall-rate self-tuning. Originals stay locally for 7 days (`tinkr recall <id>` or MCP `tinkr_retrieve`).
-2. **Send less** — Loopback proxy (`tinkr-proxy`) deduplicates repeated file reads in uncached turns and compresses large new JSON, log, CSV, and HTML tool results while keeping first, last, critical, and structural/level outliers — without touching prompt-cache prefixes or `cache_control` blocks.
-3. **Say less** — Appends a short (114-token, ≤ 300-token budget) terse-output rule at the end of the system prompt or rules file. Switches to full sentences for security warnings, destructive actions, ambiguity, or confused users, skips per-request billing (e.g. Copilot), and drops automatically if overhead isn't repaid within 5 turns.
+1. **Read less** — Declarative TOML CLI filters (`git`, `cargo`, `pytest`, `jest`/`vitest`, `tsc`, `eslint`, `docker`, `kubectl`, `helm`, `terraform`, `gh`, `aws`, `gcloud`, `az`, `npm`/`pnpm`/`bun`/`deno`/`turbo`, `pip`/`uv`/`poetry`, `go test`, `rspec`, `make`/`gradle`/`mvn`, `psql`/`sqlite3`/`duckdb`, `Get-ChildItem`/`Select-String`/`Get-Content`/`sed -n`), wrapper unwrapping (`npx`, `uv run`, `poetry run`, `bundle exec`, `docker compose exec`, unquoted Windows paths), ranged/repeated file-read deduplication (hash stubs & unified diffs), and recall-rate self-tuning. Originals stay locally for 7 days (`tinkr recall <id>` or MCP `tinkr_retrieve`).
+2. **Send less** — Loopback proxy (`tinkr-proxy`) and MCP (`tinkr_compress`/`tinkr_read`) share one universal compressor & needle detector across JSON (embedded giant strings, homogeneous maps, base64 elision), JSONL, CSV/TSV/Markdown/SQL-box/PowerShell tables, YAML/K8s/TOML, XML, HTML, Markdown docs, unified diffs (lockfile collapse), and contiguous multi-frame stack traces, plus edit-aware (`edit_file`/`str_replace`/`apply_patch`) and cross-tool read-only output deduplication in uncached turns — without touching prompt-cache prefixes or `cache_control` blocks.
+3. **Say less** — Appends a short (114-token, ≤ 150-token budget) terse-output rule at the end of the system prompt or rules file for operational/coding loops. Switches to full sentences for analytical/research, writing, architecture/tradeoff, security warnings, destructive actions, ambiguity, or confused users, skips per-request billing (e.g. Copilot), and drops automatically if overhead isn't repaid within 5 turns.
 
 ---
 
@@ -86,6 +86,16 @@ See [docs/COEXISTENCE.md](docs/COEXISTENCE.md) for full details on what is read,
 | `kubectl logs` (3,000 repeats, 1 `OOMKilled`) | 132,536 tok | 173 tok | **−99.9%** (+132,363 tok) |
 | 1.2 MB JSON array (1 `"status":"error"` outlier) | 295,971 tok | 222 tok | **−99.9%** (+295,749 tok) |
 | PowerShell `Get-ChildItem -Recurse` (`node_modules` + `src`) | 12,594 tok | 76 tok | **−99.4%** (+12,518 tok) |
+| `psql` box table (80 rows, `SQLSTATE[40P01]` outlier) | 1,167 tok | 258 tok | **−77.9%** (+909 tok) |
+| Nested JSON API envelope (embedded log + map + base64 + HTTP `503`) | 4,643 tok | 182 tok | **−96.1%** (+4,461 tok) |
+| YAML/K8s manifest (`managedFields` + base64 + `CrashLoopBackOff`) | 1,948 tok | 135 tok | **−93.1%** (+1,813 tok) |
+| Markdown RAG doc (frontmatter + headings + callout + boilerplate) | 1,185 tok | 105 tok | **−91.1%** (+1,080 tok) |
+| Multi-frame stack trace (Rust panic + `Caused by:` + Python `SIGSEGV`) | 2,073 tok | 141 tok | **−93.2%** (+1,932 tok) |
+| PowerShell `Format-Table` (70 rows, `Stopped` outlier) | 712 tok | 157 tok | **−77.9%** (+555 tok) |
+| `uv run --frozen terraform plan \| Out-String` (80 refreshes + error) | 1,465 tok | 44 tok | **−97.0%** (+1,421 tok) |
+| Multi-turn proxy session (`edit_file` baseline + `mcp__postgres__list_tables` dedup) | 4,053 tok | 91 tok | **−97.8%** (+3,962 tok) |
+| Small payload (`< 200` tokens) *(passthrough)* | 20 tok | 20 tok | **0.0%** (0 tok) |
+| Unique non-repetitive prose (`< 15%` savings) *(passthrough)* | 791 tok | 791 tok | **0.0%** (0 tok) |
 
 Every compressed output includes a recall marker (e.g. `[tinkr:4762fa | 6,362->222 tok | recall]`), and `NET` deducts all injected rules, recall markers, and recall round-trips.
 
