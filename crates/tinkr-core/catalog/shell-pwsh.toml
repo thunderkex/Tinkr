@@ -29,3 +29,12 @@ read_only = true
 executables = ["cat", "type", "get-content", "gc", "bat", "head", "tail", "more"]
 any_subcommand = true
 strategy = "file_read"
+
+[[rules]]
+id = "read"
+kind = "file_read"
+read_only = true
+executables = ["sed"]
+arg_contains = ["-n"]
+deny_args = ["-i", "--in-place"]
+strategy = "file_read"

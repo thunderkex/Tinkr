@@ -1,0 +1,11 @@
+[[rules]]
+id = "sql-cli"
+kind = "generic"
+read_only = false
+executables = ["psql", "sqlite3", "duckdb"]
+any_subcommand = true
+strategy = "auto_structured"
+omitted_label = "SQL rows"
+drop_regex = [
+  "^\\s*\\+-[-+=]+\\+\\s*$",
+]

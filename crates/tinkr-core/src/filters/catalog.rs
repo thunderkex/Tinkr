@@ -27,7 +27,7 @@ impl CatalogShard {
     }
 }
 
-static SHARDS: [CatalogShard; 7] = [
+static SHARDS: [CatalogShard; 8] = [
     CatalogShard::new("git", include_str!("../../catalog/git.toml")),
     CatalogShard::new("cargo", include_str!("../../catalog/cargo.toml")),
     CatalogShard::new("python", include_str!("../../catalog/python.toml")),
@@ -41,6 +41,7 @@ static SHARDS: [CatalogShard; 7] = [
         include_str!("../../catalog/containers-cloud.toml"),
     ),
     CatalogShard::new("shell-pwsh", include_str!("../../catalog/shell-pwsh.toml")),
+    CatalogShard::new("data-sql", include_str!("../../catalog/data-sql.toml")),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +67,8 @@ pub struct RawRule {
     pub arg_pairs: Vec<String>,
     #[serde(default)]
     pub arg_contains: Vec<String>,
+    #[serde(default)]
+    pub deny_args: Vec<String>,
     #[serde(default)]
     pub any_subcommand: bool,
     #[serde(default)]
@@ -159,8 +162,45 @@ fn base_exe(word: &str) -> String {
         .unwrap_or(w)
 }
 
-fn unwrap_runners(words: &[String]) -> &[String] {
+fn skip_exec_flags(words: &[String], mut i: usize) -> usize {
+    while i < words.len() {
+        let a = words[i].as_str();
+        if a == "--" {
+            return i + 1;
+        }
+        if matches!(
+            a,
+            "-u" | "--user"
+                | "-w"
+                | "--workdir"
+                | "-e"
+                | "--env"
+                | "-n"
+                | "--namespace"
+                | "-c"
+                | "--container"
+                | "--context"
+                | "-f"
+                | "--file"
+                | "-p"
+                | "--project-name"
+                | "--env-file"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn unwrap_runners(words: &[String]) -> (&[String], bool) {
     let mut i = 0usize;
+    let mut crossed_exec = false;
     while i < words.len() {
         let w = &words[i];
         if w.contains('=') && !w.starts_with('-') {
@@ -168,23 +208,76 @@ fn unwrap_runners(words: &[String]) -> &[String] {
             continue;
         }
         let b = base_exe(w);
-        if matches!(b.as_str(), "env" | "sudo" | "time" | "command" | "call") {
+        if matches!(b.as_str(), "time" | "command" | "call" | "cross-env") {
             i += 1;
+            continue;
+        }
+        if b == "env" {
+            i += 1;
+            while i < words.len() {
+                let a = words[i].as_str();
+                if a == "-u" || a == "--unset" {
+                    i += 2;
+                } else if a == "-i"
+                    || a == "--ignore-environment"
+                    || a == "-0"
+                    || a == "--null"
+                    || a.starts_with("--unset=")
+                    || (a.contains('=') && !a.starts_with('-'))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == "sudo" {
+            crossed_exec = true;
+            i += 1;
+            while i < words.len() {
+                let a = words[i].as_str();
+                if matches!(a, "-u" | "-g" | "-p" | "-C" | "-h") {
+                    i += 2;
+                } else if a == "--" {
+                    i += 1;
+                    break;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
             continue;
         }
         if matches!(b.as_str(), "npx" | "pnpx" | "bunx") {
             i += 1;
-            while i < words.len() && (words[i] == "--yes" || words[i] == "-y" || words[i] == "--no-install") {
-                i += 1;
+            while i < words.len() {
+                let a = words[i].as_str();
+                if a == "-p" || a == "--package" {
+                    i += 2;
+                } else if matches!(a, "--yes" | "-y" | "--no-install" | "-q" | "--quiet" | "--")
+                    || a.starts_with("--package=")
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             continue;
         }
         if b == "bundle" && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("exec")) {
             i += 2;
+            if words.get(i).map(String::as_str) == Some("--") {
+                i += 1;
+            }
             continue;
         }
-        if matches!(b.as_str(), "pnpm" | "yarn" | "npm")
-            && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("exec"))
+        if (matches!(b.as_str(), "pnpm" | "yarn" | "npm")
+            && words
+                .get(i + 1)
+                .is_some_and(|n| n.eq_ignore_ascii_case("exec") || n.eq_ignore_ascii_case("dlx")))
+            || (b == "bun" && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("x")))
         {
             i += 2;
             if words.get(i).map(String::as_str) == Some("--") {
@@ -192,9 +285,93 @@ fn unwrap_runners(words: &[String]) -> &[String] {
             }
             continue;
         }
+        if b == "uv" && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("run")) {
+            i += 2;
+            while i < words.len() {
+                let a = words[i].as_str();
+                if matches!(
+                    a,
+                    "--with"
+                        | "--with-editable"
+                        | "--extra"
+                        | "--python"
+                        | "-p"
+                        | "--directory"
+                        | "--project"
+                        | "--env-file"
+                ) {
+                    i += 2;
+                } else if a == "--" {
+                    i += 1;
+                    break;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(b.as_str(), "poetry" | "pipenv" | "pdm" | "hatch" | "rye")
+            && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("run"))
+        {
+            i += 2;
+            while i < words.len() && words[i].starts_with('-') {
+                let is_sep = words[i] == "--";
+                i += 1;
+                if is_sep {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == "dotnet"
+            && words.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case("tool"))
+            && words.get(i + 2).is_some_and(|n| n.eq_ignore_ascii_case("run"))
+        {
+            i += 3;
+            while i < words.len() && words[i].starts_with('-') {
+                let is_sep = words[i] == "--";
+                i += 1;
+                if is_sep {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(b.as_str(), "docker" | "podman" | "docker-compose" | "kubectl" | "k") {
+            let mut j = i + 1;
+            if b == "docker" && words.get(j).is_some_and(|n| n.eq_ignore_ascii_case("compose")) {
+                j += 1;
+            }
+            while j < words.len() && !words[j].eq_ignore_ascii_case("exec") {
+                let a = words[j].as_str();
+                if matches!(a, "-f" | "--file" | "-p" | "--project-name" | "-n" | "--namespace" | "--context") {
+                    j += 2;
+                } else if a.starts_with('-') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if words.get(j).is_some_and(|n| n.eq_ignore_ascii_case("exec")) {
+                crossed_exec = true;
+                j = skip_exec_flags(words, j + 1);
+                if j < words.len() {
+                    j += 1;
+                }
+                if words.get(j).map(String::as_str) == Some("--") {
+                    j += 1;
+                }
+                if j < words.len() {
+                    i = j;
+                    continue;
+                }
+            }
+        }
         break;
     }
-    &words[i..]
+    (&words[i..], crossed_exec)
 }
 
 fn positional_words<'a>(args: &'a [String], flags_with_arg: &[String]) -> Vec<&'a str> {
@@ -220,7 +397,24 @@ fn positional_words<'a>(args: &'a [String], flags_with_arg: &[String]) -> Vec<&'
 }
 
 pub fn match_words(words: &[String]) -> Option<&'static CatalogRule> {
-    let stripped = unwrap_runners(words);
+    match_words_with_boundary(words).map(|(r, _)| r)
+}
+
+fn has_denied_arg(args: &[String], deny_args: &[String]) -> bool {
+    if deny_args.is_empty() {
+        return false;
+    }
+    args.iter().any(|a| {
+        deny_args.iter().any(|d| {
+            a.eq_ignore_ascii_case(d)
+                || (d.starts_with("--") && a.starts_with(&format!("{d}=")))
+                || (d == "-i" && a.starts_with("-i"))
+        })
+    })
+}
+
+pub fn match_words_with_boundary(words: &[String]) -> Option<(&'static CatalogRule, bool)> {
+    let (stripped, crossed_exec) = unwrap_runners(words);
     let first = base_exe(stripped.first()?);
     let args = &stripped[1..];
     let quoted_exe = format!("\"{first}\"");
@@ -233,6 +427,9 @@ pub fn match_words(words: &[String]) -> Option<&'static CatalogRule> {
             if !rule.raw.executables.iter().any(|e| e == &first) {
                 continue;
             }
+            if has_denied_arg(args, &rule.raw.deny_args) {
+                continue;
+            }
             if !rule.raw.arg_pairs.is_empty() {
                 let matched_pair = rule.raw.arg_pairs.iter().any(|pair| {
                     let mut parts = pair.split_whitespace();
@@ -243,7 +440,7 @@ pub fn match_words(words: &[String]) -> Option<&'static CatalogRule> {
                         .any(|w| w[0].eq_ignore_ascii_case(a) && w[1].eq_ignore_ascii_case(b))
                 });
                 if matched_pair {
-                    return Some(rule);
+                    return Some((rule, crossed_exec));
                 }
                 continue;
             }
@@ -252,12 +449,12 @@ pub fn match_words(words: &[String]) -> Option<&'static CatalogRule> {
                     .iter()
                     .any(|a| rule.raw.arg_contains.iter().any(|c| a.eq_ignore_ascii_case(c)))
                 {
-                    return Some(rule);
+                    return Some((rule, crossed_exec));
                 }
                 continue;
             }
             if rule.raw.any_subcommand || rule.raw.any_subcommand_for.iter().any(|e| e == &first) {
-                return Some(rule);
+                return Some((rule, crossed_exec));
             }
 
             let pos = positional_words(args, &rule.raw.flags_with_arg);
@@ -269,7 +466,7 @@ pub fn match_words(words: &[String]) -> Option<&'static CatalogRule> {
             if let Some(ref second) = p1 {
                 let two = format!("{p0} {second}");
                 if rule.raw.two_word_subcommands.iter().any(|tw| tw == &two) {
-                    return Some(rule);
+                    return Some((rule, crossed_exec));
                 }
                 if rule
                     .raw
@@ -277,11 +474,11 @@ pub fn match_words(words: &[String]) -> Option<&'static CatalogRule> {
                     .iter()
                     .any(|pfx| second.starts_with(pfx.as_str()))
                 {
-                    return Some(rule);
+                    return Some((rule, crossed_exec));
                 }
             }
             if rule.raw.subcommands.iter().any(|sc| sc == &p0) {
-                return Some(rule);
+                return Some((rule, crossed_exec));
             }
         }
     }

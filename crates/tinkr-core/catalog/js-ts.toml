@@ -63,8 +63,8 @@ id = "pnpm"
 kind = "build"
 read_only = false
 executables = ["npm", "pnpm", "yarn", "bun"]
-subcommands = ["install", "i", "ci", "add", "build", "update", "upgrade", "audit", "tsc", "eslint", "lint"]
-two_word_subcommands = ["run build", "run build:prod", "run typecheck", "run lint"]
+subcommands = ["install", "i", "ci", "add", "build", "update", "upgrade", "audit", "tsc", "eslint", "lint", "pm"]
+two_word_subcommands = ["run build", "run build:prod", "run typecheck", "run lint", "pm ls"]
 strategy = "drop_lines"
 omitted_label = "package/build progress lines"
 drop_regex = [
@@ -75,4 +75,47 @@ drop_regex = [
   "^\\++\\s*$",
   "^\\s*transforming \\(\\d+\\)",
   "^\\s*✓ \\d+ modules transformed",
+]
+
+[[rules]]
+id = "deno-test"
+kind = "test"
+read_only = false
+executables = ["deno"]
+subcommands = ["test", "bench"]
+strategy = "drop_lines"
+omitted_label = "passing Deno tests"
+drop_pass_lines = true
+drop_regex = [
+  "^running \\d+ tests? from ",
+  "^Check file://",
+]
+
+[[rules]]
+id = "deno"
+kind = "build"
+read_only = true
+executables = ["deno"]
+subcommands = ["check", "lint", "info"]
+strategy = "drop_lines"
+omitted_label = "Deno progress lines"
+drop_regex = [
+  "^Check file://",
+  "^Download https://",
+]
+
+[[rules]]
+id = "turbo"
+kind = "build"
+read_only = false
+executables = ["turbo"]
+flags_with_arg = ["--filter", "-F", "--concurrency", "--cache-dir"]
+subcommands = ["run", "build", "test", "lint", "typecheck", "check"]
+strategy = "drop_lines"
+omitted_label = "turbo cache/progress lines"
+drop_regex = [
+  "^• Packages in scope:",
+  "^• Running ",
+  "^• Remote caching ",
+  "^.*:cache hit, (replaying|suppressing) logs ",
 ]

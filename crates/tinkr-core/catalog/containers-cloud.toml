@@ -26,11 +26,57 @@ omitted_label = "container noise lines"
 id = "kubectl"
 kind = "kube"
 read_only = true
-executables = ["kubectl", "k", "oc", "helm"]
+executables = ["kubectl", "k", "oc"]
 flags_with_arg = ["-n", "--namespace", "--context", "-l", "--selector", "-o", "--output", "-c", "--container"]
 subcommands = ["get", "describe", "logs", "top", "list", "status", "events"]
 strategy = "auto_structured"
 omitted_label = "cluster lines"
+
+[[rules]]
+id = "helm"
+kind = "kube"
+read_only = true
+executables = ["helm"]
+flags_with_arg = ["-n", "--namespace", "--kube-context", "-f", "--values", "-o", "--output"]
+subcommands = ["list", "ls", "status", "get", "history", "search", "show", "template", "lint", "env", "version"]
+two_word_subcommands = ["repo list", "search repo", "search hub"]
+strategy = "auto_structured"
+omitted_label = "helm lines"
+
+[[rules]]
+id = "helm-mutating"
+kind = "build"
+read_only = false
+executables = ["helm"]
+flags_with_arg = ["-n", "--namespace", "--kube-context", "-f", "--values", "-o", "--output"]
+subcommands = ["install", "upgrade", "uninstall", "rollback", "diff"]
+strategy = "auto_structured"
+omitted_label = "helm lines"
+
+[[rules]]
+id = "terraform"
+kind = "kube"
+read_only = true
+executables = ["terraform", "tofu"]
+flags_with_arg = ["-chdir", "-var", "-var-file", "-state"]
+subcommands = ["show", "state", "output", "providers", "validate", "graph", "version"]
+strategy = "auto_structured"
+omitted_label = "terraform lines"
+
+[[rules]]
+id = "terraform-plan"
+kind = "build"
+read_only = false
+executables = ["terraform", "tofu"]
+flags_with_arg = ["-chdir", "-var", "-var-file", "-state", "-out"]
+subcommands = ["plan", "apply", "destroy", "refresh", "init"]
+strategy = "auto_structured"
+omitted_label = "terraform refresh lines"
+drop_regex = [
+  "^.*: Refreshing state\\.\\.\\.",
+  "^.*: Reading\\.\\.\\.",
+  "^.*: Read complete after ",
+]
 
 [[rules]]
 id = "gh"
@@ -65,3 +111,23 @@ omitted_label = "AWS table border/repetitive lines"
 drop_regex = [
   "^\\s*\\+-[-+]+\\s*$",
 ]
+
+[[rules]]
+id = "gcloud"
+kind = "kube"
+read_only = true
+executables = ["gcloud"]
+flags_with_arg = ["--project", "--zone", "--region", "--format", "--filter", "--account", "--configuration"]
+arg_contains = ["list", "describe", "read", "get-iam-policy"]
+strategy = "auto_structured"
+omitted_label = "gcloud lines"
+
+[[rules]]
+id = "az"
+kind = "kube"
+read_only = true
+executables = ["az"]
+flags_with_arg = ["--resource-group", "-g", "--subscription", "--output", "-o", "--query"]
+arg_contains = ["list", "show"]
+strategy = "auto_structured"
+omitted_label = "az lines"

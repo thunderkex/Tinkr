@@ -70,6 +70,7 @@ omitted_label = "passing/progress lines"
 drop_pass_lines = true
 drop_regex = [
   "^\\[INFO\\] (Scanning|Downloading|Downloaded|Building|Compiling)",
+  "^> Task :\\S+ (UP-TO-DATE|FROM-CACHE|NO-SOURCE)\\s*$",
 ]
 
 [[rules]]
@@ -83,5 +84,8 @@ omitted_label = "build progress lines"
 drop_regex = [
   "^\\s*(Determining projects to restore|Restored\\s|Restore complete)",
   "^make\\[\\d+\\]: (Entering|Leaving)",
+  "^make(\\[\\d+\\])?: Nothing to be done for ",
+  "^> Task :\\S+ (UP-TO-DATE|FROM-CACHE|NO-SOURCE)\\s*$",
+  "^\\[INFO\\] (Scanning|Downloading|Downloaded|Building|Compiling)",
   "^\\s*\\[\\s*\\d+%\\] Building ",
 ]

@@ -28,12 +28,37 @@ fn all_declarative_toml_rules_compile_and_cover_rtk_parity_matrix() {
     assert_eq!(classify::profile_id_of("Get-ChildItem -Recurse"), "ls");
     assert_eq!(classify::profile_id_of("Select-String -Path src/*.rs -Pattern foo"), "grep");
     assert_eq!(classify::profile_id_of("Get-Content app.log"), "read");
+    assert_eq!(classify::profile_id_of("uv run --frozen pytest -q"), "pytest");
+    assert_eq!(classify::profile_id_of("poetry run pytest"), "pytest");
+    assert_eq!(classify::profile_id_of("npm exec -- vitest run"), "jest-vitest");
+    assert_eq!(classify::profile_id_of("cross-env NODE_ENV=test npx jest"), "jest-vitest");
+    assert_eq!(classify::profile_id_of("dotnet tool run eslint src/"), "eslint");
+    assert_eq!(classify::profile_id_of("docker compose exec api pytest"), "pytest");
+    assert_eq!(classify::profile_id_of("psql -c 'SELECT 1'"), "sql-cli");
+    assert_eq!(classify::profile_id_of("sqlite3 app.db 'SELECT * FROM users'"), "sql-cli");
+    assert_eq!(classify::profile_id_of("duckdb -c 'SELECT 1'"), "sql-cli");
+    assert_eq!(classify::profile_id_of("terraform plan"), "terraform-plan");
+    assert_eq!(classify::profile_id_of("terraform state list"), "terraform");
+    assert_eq!(classify::profile_id_of("helm template my-chart"), "helm");
+    assert_eq!(classify::profile_id_of("gcloud compute instances list"), "gcloud");
+    assert_eq!(classify::profile_id_of("az vm list"), "az");
+    assert_eq!(classify::profile_id_of("deno test"), "deno-test");
+    assert_eq!(classify::profile_id_of("bun test"), "jest-vitest");
+    assert_eq!(classify::profile_id_of("turbo run build"), "turbo");
+    assert_eq!(classify::profile_id_of("make all"), "build");
+    assert_eq!(classify::profile_id_of("./gradlew test"), "jvm-test");
+    assert_eq!(classify::profile_id_of("mvn test"), "jvm-test");
 
     assert_eq!(classify::is_segment_read_only("gh pr list"), Some(true));
     assert_eq!(classify::is_segment_read_only("aws s3 ls s3://my-bucket"), Some(true));
     assert_eq!(classify::is_segment_read_only("npx tsc --noEmit"), Some(true));
     assert_eq!(classify::is_segment_read_only("npx eslint src/"), Some(true));
     assert_eq!(classify::is_segment_read_only("cargo test"), Some(false));
+    assert_eq!(classify::is_segment_read_only("terraform show"), Some(true));
+    assert_eq!(classify::is_segment_read_only("terraform apply"), Some(false));
+    assert_eq!(classify::is_segment_read_only("helm list"), Some(true));
+    assert_eq!(classify::is_segment_read_only("helm upgrade app ./chart"), Some(false));
+    assert_eq!(classify::is_segment_read_only("docker compose exec api git status"), Some(false));
 }
 
 #[test]

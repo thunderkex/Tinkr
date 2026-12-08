@@ -38,7 +38,7 @@ any_subcommand = true
 strategy = "drop_lines"
 omitted_label = "package download/cache lines"
 drop_regex = [
-  "^\\s*(Collecting |Using cached |Requirement already satisfied:|Obtaining |Preparing metadata |Downloading |Building wheel for |Created wheel for |Stored in directory:|Installing collected packages:)",
+  "^\\s*(Collecting |Using cached |Requirement already satisfied:|Obtaining |Preparing metadata |Downloading |Building wheel for |Created wheel for |Stored in directory:|Installing collected packages:|Resolved \\d+ packages?|Prepared \\d+ packages?|Installed \\d+ packages?|Audited \\d+ packages?|Uninstalled \\d+ packages?)",
   "^\\s*━+",
 ]
 
